@@ -231,7 +231,7 @@ func (m *model) View() string {
 	} else if m.choosingProfile {
 		step = "本地配置"
 	}
-	line(title.Render(" NODEPICK ") + "  " + mint.Render(step) + "   " + dim.Render("2.8"))
+	line(title.Render(" NODEPICK ") + "  " + mint.Render(step) + "   " + dim.Render(version))
 	rule()
 	if m.state == home || m.state == loading {
 		if m.nics != nil || m.choosingProfile {

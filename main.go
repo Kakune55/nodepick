@@ -31,6 +31,8 @@ func setOutboundInterface(name string) {
 	}).Resolver
 }
 
+const version = "0.1.0"
+
 func main() { os.Exit(cli()) }
 func cli() int {
 	L.SetLevel(L.SILENT)
@@ -56,7 +58,7 @@ func cli() int {
 	dry := flag.Bool("dry-run", false, "只解析并估算，不连接节点")
 	js := flag.Bool("json", false, "标准输出改为 JSON（含失败、淘汰记录）")
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "NodePick 2.8  •  单路节点优选\n用法  nodepick [选项] <订阅链接 | 文件 | ->\n也可通过 NODEPICK_SUB 环境变量提供链接。选项放在订阅前。")
+		fmt.Fprintln(os.Stderr, "NodePick "+version+"  •  单路节点优选\n用法  nodepick [选项] <订阅链接 | 文件 | ->\n也可通过 NODEPICK_SUB 环境变量提供链接。选项放在订阅前。")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
