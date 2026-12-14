@@ -33,7 +33,7 @@ jobs:
           CGO_ENABLED: '0'
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
-        run: go build -trimpath -ldflags='-s -w' -o dist/nodepick$(go env GOEXE) .
+        run: go build -tags no_easytier,no_zerotier -trimpath -ldflags='-s -w' -o dist/nodepick$(go env GOEXE) .
 
       - uses: actions/upload-artifact@v6
         with:

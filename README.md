@@ -7,7 +7,7 @@ NodePick 是一个用 Go 编写的代理节点测速工具。它结合网页响�
 安装 Go 1.26.1 或更高版本，在项目目录用 PowerShell 运行以下命令。
 
 ~~~powershell
-go build -o nodepick.exe .
+go build -tags no_easytier,no_zerotier -trimpath -ldflags '-s -w' -o nodepick.exe .
 .\nodepick.exe
 ~~~
 
