@@ -17,13 +17,19 @@ import (
 )
 
 type node struct {
-	Multi                            *verification
+	failedRound                      int
+	Accelerating, DeepTested         bool
+	WarmSamples                      int
+	WarmSpread                       float64
+	historyScore                     float64
+	lastTest                         int64
 	DownloadSamples                  int
 	RepeatError                      string
 	WebScore, VideoScore, SteadyMiBs float64
 	id                               int
 	rt                               *http.Transport
 	WarmMS                           float64
+	JitterMS                         *float64
 	WarmFailure                      string
 	Retried                          bool
 	Reused                           [3]bool
@@ -41,6 +47,10 @@ type node struct {
 	proxy                            C.Proxy
 }
 type options struct {
+	allWeb              bool
+	budgetMiB           int
+	historyPath         string
+	noHistory           bool
 	deep                int
 	dual, customTimeout bool
 	custom              bool
@@ -52,12 +62,14 @@ type options struct {
 	ping, download                                       string
 }
 
-func (o options) size(round int) int64 { return int64([3]int{0, o.small, o.large}[round]) * 1024 }
+func (o options) size(round int) int64 {
+	return int64([4]int{0, o.small, o.large, max(4096, o.large)}[round]) * 1024
+}
 func (o options) endpoint(round int) string {
 	if round == 0 {
 		return o.ping
 	}
-	if round == 1 && o.dual && o.download == defaultDownload && o.small <= 360 {
+	if round == 1 && (o.dual || o.allWeb) && o.download == defaultDownload && o.small <= 360 {
 		return webObject
 	}
 	return strings.ReplaceAll(o.download, "{bytes}", fmt.Sprint(o.size(round)))
@@ -82,6 +94,10 @@ func choose(a []*node) *node {
 	return best
 }
 func tournament(a []*node, o options, run func(*node, options, int)) []*node {
+	o = o.fit(len(a))
+	if o.dual && o.historyPath != "" {
+		defer remember(a, o.historyPath)()
+	}
 	defer func(nodes []*node) {
 		for _, n := range nodes {
 			if n.rt != nil {
@@ -99,9 +115,12 @@ func tournament(a []*node, o options, run func(*node, options, int)) []*node {
 			return nil
 		}
 		k := min(len(a), []int{len(a), o.shortlist, o.finalists}[r])
+		if k == 0 {
+			return nil
+		}
 		if r > 0 {
-			if o.dual {
-				a = dualCandidates(a, k, r, min(o.reserve, 3-r))
+			if o.dual || (o.allWeb && r == 1) {
+				a = dualCandidates(a, k, r, o.reserve)
 			} else {
 				a = shortlist(a, k, min(o.reserve, 3-r))
 			}
@@ -145,7 +164,7 @@ func tournament(a []*node, o options, run func(*node, options, int)) []*node {
 		wg.Wait()
 		next := ranked(a, r)
 		passed := len(next)
-		if o.dual && r == 0 {
+		if (o.dual || o.allWeb) && r == 0 {
 			// The 204 endpoint is a single site. Give even failed probes a chance
 			// to reach the independent small-object host.
 			next = append([]*node(nil), a...)
@@ -158,7 +177,7 @@ func tournament(a []*node, o options, run func(*node, options, int)) []*node {
 			}
 		}
 		fmt.Fprintf(log, "→ %d 通过", passed)
-		if o.dual && r == 0 && passed < len(next) {
+		if r == 0 && passed < len(next) {
 			fmt.Fprintf(log, "，%d 个冷/热探测失败节点仍参与小样", len(next)-passed)
 		}
 		if len(fail) > 0 {
@@ -171,7 +190,7 @@ func tournament(a []*node, o options, run func(*node, options, int)) []*node {
 		a = next
 	}
 	if o.deepCount(len(a)) > 0 {
-		return deepRound(a, o, log)
+		return deepRound(a, o, log, run)
 	}
 	return a
 }

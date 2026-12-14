@@ -8,12 +8,14 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
 )
 
 type sample struct {
+	accelerating                bool
 	total, first, speed, steady float64
 	bytes                       int64
 	reused                      bool
@@ -50,7 +52,9 @@ func measure(ctx context.Context, rt http.RoundTripper, target string, size int6
 	s.reused = reused.Load()
 	if e != nil {
 		s.reason = "连接/TLS"
-		if ctx.Err() != nil {
+		if strings.Contains(e.Error(), "dns resolve failed") {
+			s.reason = "DNS 失败"
+		} else if ctx.Err() != nil {
 			s.reason = "超时"
 		}
 		return
@@ -72,7 +76,7 @@ func measure(ctx context.Context, rt http.RoundTripper, target string, size int6
 		s.bytes = int64(count)
 		bodyStart := time.Now()
 		if size >= 1<<20 && err == nil {
-			read, werr := io.CopyN(io.Discard, resp.Body, (512<<10)-s.bytes)
+			read, werr := io.CopyN(io.Discard, resp.Body, min(size/2, 1<<20)-s.bytes)
 			s.bytes += read
 			err = werr
 		}
@@ -102,8 +106,11 @@ func measure(ctx context.Context, rt http.RoundTripper, target string, size int6
 				s.steady = float64(size-offset) / 1048576 / tail.Seconds()
 			}
 			if size >= 128*1024 && tail >= 40*time.Millisecond {
-				v := variation(windows)
-				s.variation = &v
+				s.accelerating = windows[0] > windows[2] && windows[1] > windows[3] && windows[0]+windows[1] > 1.5*(windows[2]+windows[3])
+				if !s.accelerating {
+					v := variation(windows)
+					s.variation = &v
+				}
 			}
 		}
 	}
@@ -157,10 +164,20 @@ func (n *node) run(o options, r int) {
 		s = probe(0)
 	}
 	n.Bytes += s.bytes
-	if o.dual && r == 2 && base.Err() == nil && s.reason != "HTTP 429" {
-		second := probe(o.size(r))
-		n.Bytes += second.bytes
-		s, n.DownloadSamples, n.RepeatError = combineSamples(s, second)
+	if r == 3 {
+		if s.reason != "" || s.speed <= 0 {
+			n.RepeatError = s.reason
+			if n.RepeatError == "" {
+				n.RepeatError = "采样过短"
+			}
+			if base.Err() == nil {
+				n.VideoScore *= .65
+				n.Score = n.gradeCombined()
+			}
+			return
+		}
+		n.DeepTested = true
+		r = 2 // replace the short download metrics, preserving the page sample
 	}
 	n.Failure = s.reason
 	if s.reason != "" {
@@ -171,68 +188,47 @@ func (n *node) run(o options, r int) {
 	n.Reused[r] = s.reused
 	n.BodyMiBs[r] = s.speed
 	if r == 0 {
-		warm := probe(0)
-		switch {
-		case warm.reason != "":
-			n.WarmFailure = warm.reason
-		case !warm.reused:
-			n.WarmFailure = "未复用"
-		default:
-			n.WarmMS = warm.total
+		var times []float64
+		for range 3 {
+			warm := probe(0)
+			if warm.reason != "" {
+				n.WarmFailure = warm.reason
+				break
+			}
+			if !warm.reused {
+				n.WarmFailure = "未复用"
+				continue
+			}
+			times = append(times, warm.total)
 		}
+		if len(times) > 0 {
+			// Jitter uses consecutive responses in arrival order, before sorting.
+			if len(times) >= 2 {
+				var jitter float64
+				for i := 1; i < len(times); i++ {
+					jitter += math.Abs(times[i] - times[i-1])
+				}
+				jitter /= float64(len(times) - 1)
+				n.JitterMS = &jitter
+			}
+			sort.Float64s(times)
+			n.WarmMS = (times[len(times)/2] + times[(len(times)-1)/2]) / 2
+			n.WarmSamples = len(times)
+			n.WarmSpread = (times[len(times)-1] - times[0]) / max(1, n.WarmMS)
+		}
+		n.Score = 100 * n.responsePoints() / 65
 	} else if r == 1 {
 		n.WebScore = n.gradeWeb()
+		n.Score = n.WebScore
 	} else if r == 2 {
+		n.DownloadSamples++
+		n.Accelerating = s.accelerating
 		n.SteadyMiBs = s.steady
 		n.VariationPct = s.variation
 		n.VideoScore = n.gradeVideo()
-		if n.RepeatError != "" {
-			n.VideoScore *= .65
-		}
-	}
-	n.Pass = r + 1
-	n.Score = n.quality(r)
-	if o.dual && r == 2 {
 		n.Score = n.gradeCombined()
 	}
-	if o.dual && r == 1 {
-		n.Score = n.WebScore
-	}
-}
-func (n *node) quality(r int) float64 {
-	delay := func(ms, scale float64) float64 {
-		if ms <= 0 {
-			return 0
-		}
-		return scale / (scale + ms)
-	}
-	cold := delay(n.MS[0], 1500)
-	warm := delay(n.WarmMS, 350)
-	if n.WarmMS == 0 {
-		warm = .45 * cold
-	}
-	latency := .2*cold + .8*warm
-	if n.Retried {
-		latency *= .85
-	}
-	if r == 0 {
-		return 100 * latency
-	}
-	small := .5*delay(n.FirstMS[1], 500) + .5*delay(n.MS[1], 750)
-	if r == 1 {
-		return 100 * (.50*latency + .50*small)
-	}
-	speed := n.downloadSpeed()
-	// Very short buffered transfers are not reliable throughput samples.
-	if speed == 0 {
-		return 100 * (.35*latency + .35*small + .3*delay(n.MS[2], 900))
-	}
-	bandwidth := speed / (speed + 1)
-	stable := .5
-	if n.VariationPct != nil {
-		stable = 100 / (100 + *n.VariationPct)
-	}
-	return 100 * (.3*latency + .25*small + .35*bandwidth + .1*stable)
+	n.Pass = r + 1
 }
 func speedText(n node) string {
 	if n.downloadSpeed() <= 0 {
@@ -241,10 +237,16 @@ func speedText(n node) string {
 	return fmt.Sprintf("%.2f", n.downloadSpeed())
 }
 func variationText(n node) string {
-	if n.VariationPct == nil {
+	switch {
+	case n.VariationPct != nil:
+		return fmt.Sprintf("%.0f%%", *n.VariationPct)
+	case n.Accelerating:
+		return "↗"
+	case n.DownloadSamples > 0:
+		return "?"
+	default:
 		return "–"
 	}
-	return fmt.Sprintf("%.0f%%", *n.VariationPct)
 }
 func downloadTTFB(n node) float64 {
 	if n.Pass == 3 {

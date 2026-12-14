@@ -11,19 +11,36 @@ go build -o nodepick.exe .
 .\nodepick.exe
 ~~~
 
-程序会优先读取环境变量 `NODEPICK_SUB`，再查找本机 Clash Verge 配置。也可以按 `s` 粘贴订阅链接或文件路径。支持 Clash YAML、节点列表、URI 和 Base64 订阅，不会展开远程 provider。
+交互界面优先使用命令行指定的订阅，其次是 `NODEPICK_SUB`。未指定时，自动查找 Clash Verge Rev 生成的 `clash-verge.yaml`：Windows 查 `%APPDATA%`，macOS 查 `~/Library/Application Support`，Linux 查 `$XDG_DATA_HOME`（默认 `~/.local/share`）、用户配置目录和 Flatpak 数据目录。
 
-1. 按 `Enter` 预览节点和预计流量。按 `Tab` 切换模式，再按 `Enter` 开测。
-2. 在结果页按 `Tab` 切换榜单，按 `/` 搜索，用方向键查看节点详情。
-3. 按 `d` 单独复测选中节点，按 `r` 重测整组，按 `q` 退出。
+找不到时，再查用户配置目录和 `~/.config` 下 `mihomo`、`clash` 的 `config.yaml` 或 `config.yml`。按 `s` 可改用订阅链接或文件路径。支持 Clash YAML、节点列表、URI 和 Base64 订阅，不会展开远程 provider。
+
+1. 首页 `p` 选择本地配置，`F2` 选择出站网卡，`←→` 或 `Tab` 切换档位（Lite / Standard / Heavy / Max），`b` 切换预算。`Enter` 预览，再按一次开测。
+2. `1–5` 切榜，`/` 搜索，`Enter` 查看详情，`↑↓` 切换节点。
+3. `v` 手动四路验证（额外最多 32 MiB，不计分），`r` 重测，`q` 退出。
+
+指定网卡后，节点域名通过该网卡使用阿里 DoH（223.5.5.5）解析。选回「系统默认」恢复原解析方式。
+
+`p` 列出 Verge 运行配置和已缓存的订阅。订阅名来自 `profiles.yaml` 的 `items[].name`，`[当前]` 表示该项的 `uid` 与 `current` 一致。选择只影响 NodePick 本次测速。
 
 ## 怎么看结果
 
-交互界面默认使用综合模式。先测冷、热连接和小文件加载，再对最多 64 个节点各下载两次 1 MiB。综合排名取网页分和下载分的调和平均，兼顾打开页面和连续播放视频的体验。
+抖动（ms）取相邻热连接响应时间差的绝对值均值。下载波动以百分比显示，`↗` 表示仍在加速，`?` 表示采样不足，`–` 表示未测或下载失败。
 
-前 5 名自动进行四连接复测，结果计入下载分并重新排名。表格中的 **MiB/s** 是第三轮单连接速度，详情中的 **Mbps** 是四连接合计速度。手动按 `d` 复测只供对照，不改排名。
+交互界面默认选中 Standard。四档默认全员测网页（每节点 32 KiB），首轮响应失败也能参加。设置预算后按可用流量缩减名额。
 
-**按量计费时请先看预览。** 以 61 个节点为例，综合模式最多读取 297.25 MiB 正文，其中四连接复测最多占 160 MiB。可切换到省流模式，或用 `-deep 0` 关闭自动复测。倍率从节点名估算，实际扣费以服务商账单为准。
+| 档位 | 单路下载 | 单路深测 | 61 个节点的正文上限 |
+|---|---:|---:|---:|
+| Lite | 4 × 512 KiB | — | 3.91 MiB |
+| Standard | 8 × 1 MiB | — | 9.91 MiB |
+| Heavy | 16 × 1 MiB | 3 × 4 MiB | 29.91 MiB |
+| Max | 24 × 1 MiB | 6 × 4 MiB | 49.91 MiB |
+
+四档使用相同的网页测试目标和评分公式。综合分为网页 65%、下载 35% 的加权调和平均。网页分由冷连接（10）、热连接（35）、抖动与有效样本数（20）、首字节（20）和加载耗时（15）组成。下载分由速度（75）、稳定性（17）和首字节（8）组成。缺少波动数据时稳定性取半分。
+
+Heavy 和 Max 深测优先覆盖综合第一、仍在加速和后段高速的节点。速度仍在上升时标记「未跑满」。`-deep 0` 跳过深测。
+
+本地缓存最近七天的下载分和时间，用于轮换候选。订阅与节点以哈希标识。`-no-history` 关闭缓存。
 
 ## 命令行
 
@@ -36,8 +53,8 @@ go build -o nodepick.exe .
 # 只测名称匹配的节点
 .\nodepick.exe -cli -dual -filter '日本|新加坡' .\sub.yaml
 
-# 导出结果，跳过四连接复测
-.\nodepick.exe -dual -deep 0 -json .\sub.yaml > results.json
+# 限制正文预算并导出结果
+.\nodepick.exe -dual -budget 16 -json .\sub.yaml > results.json
 
 .\nodepick.exe -h
 ~~~

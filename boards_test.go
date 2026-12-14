@@ -12,7 +12,7 @@ import (
 func TestDualBoards(t *testing.T) {
 	o := dualPlan(defaults())
 	o.download = defaultDownload
-	if o.endpoint(1) != webObject || o.limit(2) != 18*time.Second || o.budget(61) != (61*256+122*1024)<<10 {
+	if o.endpoint(1) != webObject || o.limit(2) != 18*time.Second || o.budget(61) != (61*32+24*1024)<<10 {
 		t.Fatal(o)
 	}
 	a := &node{Name: "web", Pass: 2, WebScore: 90, Failure: "HTTP 429"}
@@ -31,10 +31,12 @@ func TestSpread(t *testing.T) {
 	if dualCandidates(a, 4, 1, 0)[3] != a[4] {
 		t.Fatal("missing region")
 	}
-	a[4].BodyMiBs[1] = 9
+	for _, n := range a[:4] {
+		n.lastTest = 1
+	}
 	pick := dualCandidates(a, 2, 2, 0)
 	if pick[0] != a[0] || pick[1] != a[4] {
-		t.Fatal("missing throughput contender")
+		t.Fatal("missing untested contender")
 	}
 }
 func TestSteadySample(t *testing.T) {

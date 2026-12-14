@@ -52,32 +52,51 @@ func TestConnectionReuseAndBody(t *testing.T) {
 	if n.Pass != 3 || n.WarmMS <= 0 || n.Reused[0] || !n.Reused[1] || !n.Reused[2] || n.Bytes != 160<<10 || n.BodyMiBs[2] <= 0 || n.VariationPct == nil || n.FirstMS[1] <= 0 {
 		t.Fatalf("unexpected measurement: %+v", n)
 	}
+	if n.WarmSamples != 3 || n.JitterMS == nil || *n.JitterMS < 0 {
+		t.Fatalf("missing warm jitter: %+v", n)
+	}
 	o.ping = srv.URL + "/close"
 	n.rt.CloseIdleConnections()
 	m := &node{rt: n.rt}
 	m.run(o, 0)
-	if m.WarmMS != 0 || m.WarmFailure != "未复用" || m.Pass != 1 {
+	if m.WarmMS != 0 || m.JitterMS != nil || m.WarmFailure != "未复用" || m.Pass != 1 {
 		t.Fatalf("cold reconnect called warm: %+v", m)
 	}
 }
 func TestWeightedScore(t *testing.T) {
 	a := node{MS: [3]float64{1700, 310, 500}, WarmMS: 150}
 	b := node{MS: [3]float64{700, 310, 500}, WarmMS: 450}
-	if a.quality(0) <= b.quality(0) {
+	if a.responsePoints() <= b.responsePoints() {
 		t.Fatal("warm should outweigh cold here")
 	}
 	b = a
 	b.Retried = true
-	if b.quality(0) >= a.quality(0) {
+	if b.responsePoints() >= a.responsePoints() {
 		t.Fatal("no retry penalty")
 	}
 	a.BodyMiBs[2] = 3
 	b = a
 	b.BodyMiBs[2] = .3
-	if a.quality(2) <= b.quality(2) {
+	if a.gradeVideo() <= b.gradeVideo() {
 		t.Fatal("throughput ignored")
 	}
 	if variation([4]float64{1, 1, 1, 1}) != 0 || variation([4]float64{1, 2, 1, 9}) <= 0 {
 		t.Fatal("variation")
+	}
+}
+
+func TestDailyRanking(t *testing.T) {
+	low, high := 2.8, 257.0
+	a := node{WarmMS: 103, WarmSamples: 3, JitterMS: &low, MS: [3]float64{421, 300}, FirstMS: [3]float64{0, 146}}
+	b := a
+	b.JitterMS = &high
+	if a.gradeWeb()-b.gradeWeb() < 15 {
+		t.Fatal("severe jitter should reduce the web score")
+	}
+	// The Max run's two leaders: compare only the effect of the new weighting.
+	a.WebScore, a.VideoScore = 87.7, 68.3
+	b.WebScore, b.VideoScore = 74.8, 81.1
+	if a.gradeCombined() <= b.gradeCombined() {
+		t.Fatal("daily ranking should favor the more responsive node")
 	}
 }

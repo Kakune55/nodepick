@@ -1,6 +1,7 @@
 package main
 
 import (
+	"math/rand/v2"
 	"regexp"
 	"sort"
 	"strings"
@@ -12,11 +13,11 @@ const webObject = "https://www.gstatic.com/webp/gallery/1.png"
 
 func dualPlan(o options) options {
 	o.dual = true
-	o.shortlist, o.finalists, o.small, o.large = 500, 64, 256, 1024
+	o.shortlist, o.finalists, o.small, o.large = 500, 24, 32, 1024
 	return o
 }
 func (o options) limit(r int) time.Duration {
-	if o.dual && r == 2 && !o.customTimeout {
+	if o.dual && r >= 2 && !o.customTimeout {
 		return 18 * time.Second
 	}
 	return o.timeout
@@ -31,26 +32,49 @@ func (n *node) downloadSpeed() float64 {
 	}
 	return n.BodyMiBs[2]
 }
+
+// The same 65 response points drive first-round selection and the web grade.
+func (n *node) responsePoints() float64 {
+	cold := 0.0
+	if n.MS[0] > 0 {
+		cold = 10 / (1 + max(0, n.MS[0]-300)/1500)
+	}
+	if n.Retried {
+		cold *= .5
+	}
+	if n.WarmMS <= 0 {
+		return cold
+	}
+	hot := max(0, n.WarmMS-50) / 220
+	stable := 0.0
+	if n.JitterMS != nil {
+		j := *n.JitterMS / 40
+		stable = 20 * float64(n.WarmSamples) / 3 / (1 + j*j)
+	}
+	return cold + 35/(1+hot*hot) + stable
+}
+
 func (n *node) gradeWeb() float64 {
-	// A page load includes both the response wait and the first small object.
-	return .48*n.quality(0) + 27/(1+n.FirstMS[1]/400) + 25/(1+n.MS[1]/900)
+	return n.responsePoints() + 20/(1+n.FirstMS[1]/400) + 15/(1+n.MS[1]/900)
 }
 func (n *node) gradeCombined() float64 {
-	if n.WebScore+n.VideoScore == 0 {
+	if n.WebScore <= 0 || n.VideoScore <= 0 {
 		return 0
 	}
-	return 2 * n.WebScore * n.VideoScore / (n.WebScore + n.VideoScore)
+	return 1 / (.65/n.WebScore + .35/n.VideoScore)
 }
 func (n *node) gradeVideo() float64 {
 	v := n.downloadSpeed()
 	if v <= 0 {
 		return 0
 	}
+	// Missing variation (including a rising transfer) is neutral, not zero jitter.
 	stability := .5
 	if n.VariationPct != nil {
-		stability = 100 / (100 + *n.VariationPct)
+		spread := *n.VariationPct / 80
+		stability = 1 / (1 + spread*spread)
 	}
-	return 80*v/(v+2) + 12*stability + 8/(1+n.FirstMS[2]/750)
+	return 75*v/(v+2) + 17*stability + 8/(1+n.FirstMS[2]/750)
 }
 func boards(nodes []*node) (web, video []*node) {
 	for _, n := range nodes {
@@ -114,42 +138,48 @@ func dualCandidates(a []*node, k, r, reserve int) []*node {
 			}
 		}
 	} else {
+		for _, n := range a[:max(1, k/4)] {
+			add(n)
+		}
 		hot := append([]*node(nil), a...)
 		sort.SliceStable(hot, func(i, j int) bool {
 			x, y := hot[i].WarmMS, hot[j].WarmMS
 			return x > 0 && (y <= 0 || x < y)
 		})
-		// Give the fastest warm probes and distinct regions independent
-		// chances before filling the remaining slots by web and throughput.
-		if k >= 6 {
-			for _, n := range hot {
-				if n.WarmMS <= 0 || len(order) >= 1+k/4 {
-					break
-				}
+		limit := len(order) + k/6
+		for _, n := range hot {
+			if n.WarmMS <= 0 || len(order) >= limit {
+				break
+			}
+			add(n)
+		}
+		seen := map[string]bool{}
+		for _, n := range order {
+			seen[region(n.Name)] = true
+		}
+		limit = len(order) + k/6
+		for _, n := range a {
+			if len(order) >= limit {
+				break
+			}
+			if loc := region(n.Name); loc != "" && !seen[loc] {
 				add(n)
-			}
-			seen := map[string]bool{}
-			for _, n := range order {
-				seen[region(n.Name)] = true
-			}
-			for _, n := range hot {
-				loc := region(n.Name)
-				if len(order) >= k/2 {
-					break
-				}
-				if n.WarmMS > 0 && loc != "" && !seen[loc] {
-					add(n)
-					seen[loc] = true
-				}
+				seen[loc] = true
 			}
 		}
-		fast := append([]*node(nil), a...)
-		sort.SliceStable(fast, func(i, j int) bool { return fast[i].BodyMiBs[1] > fast[j].BodyMiBs[1] })
-		for i := 0; i < len(fast) && len(order) < k; i++ {
-			add(fast[i])
-			if len(order) < k {
-				add(a[i])
+		sort.SliceStable(hot, func(i, j int) bool { return hot[i].historyScore > hot[j].historyScore })
+		limit = len(order) + k/6
+		for _, n := range hot {
+			if len(order) >= limit || n.historyScore <= 0 {
+				break
 			}
+			add(n)
+		}
+		// Rotate untested nodes first. A short page load is not a bandwidth test.
+		rand.Shuffle(len(hot), func(i, j int) { hot[i], hot[j] = hot[j], hot[i] })
+		sort.SliceStable(hot, func(i, j int) bool { return hot[i].lastTest < hot[j].lastTest })
+		for _, n := range hot {
+			add(n)
 		}
 	}
 	for _, n := range a {
@@ -165,40 +195,34 @@ func (n *node) steadyLabel() string {
 }
 
 func (o options) budget(count int) int64 {
-	runs := int64(1)
-	if o.dual {
-		runs = 2
-	}
-	return int64(o.deepCount(count))*(32<<20) + int64(min(count, o.shortlist))*o.size(1) + runs*int64(min(count, o.finalists))*o.size(2)
+	o = o.fit(count)
+	return int64(o.deepCount(count))*o.size(3) + int64(o.shortlist)*o.size(1) + int64(o.finalists)*o.size(2)
 }
 
-func equalSizeRate(a, b float64) float64 {
-	if a <= 0 || b <= 0 {
-		return 0
-	}
-	return 2 * a * b / (a + b)
-}
-
-func combineSamples(a, b sample) (sample, int, string) {
-	if a.reason != "" && b.reason != "" {
-		return a, 0, b.reason
-	}
-	if a.reason != "" {
-		return b, 1, a.reason
-	}
-	if b.reason != "" {
-		return a, 1, b.reason
-	}
-	a.total = (a.total + b.total) / 2
-	a.first = (a.first + b.first) / 2
-	a.reused = a.reused && b.reused
-	a.speed = equalSizeRate(a.speed, b.speed)
-	a.steady = equalSizeRate(a.steady, b.steady)
-	if a.variation != nil && b.variation != nil {
-		v := (*a.variation + *b.variation) / 2
-		a.variation = &v
+func (o options) fit(count int) options {
+	if o.allWeb {
+		o.shortlist = count
 	} else {
-		a.variation = nil
+		o.shortlist = min(count, o.shortlist)
 	}
-	return a, 2, ""
+	o.finalists = min(o.shortlist, o.finalists)
+	o.deep = o.deepCount(count)
+	if o.budgetMiB == 0 {
+		return o
+	}
+	left := int64(o.budgetMiB) << 20
+	// Reserve at least one download, then share the remaining bytes between stages.
+	web := min(max(left/4, o.size(1)), max(0, left-o.size(2)))
+	if o.allWeb {
+		web = max(0, left-o.size(2))
+	}
+	o.shortlist = min(o.shortlist, int(web/o.size(1)))
+	left -= int64(o.shortlist) * o.size(1)
+	if left >= int64(o.finalists)*o.size(2)+int64(o.deep)*o.size(3) {
+		return o
+	}
+	o.finalists = min(o.shortlist, o.finalists, int(left/o.size(2)))
+	o.deep = min(o.deep, o.finalists/2, int(left/(2*o.size(3))))
+	o.finalists = min(o.finalists, int((left-int64(o.deep)*o.size(3))/o.size(2)))
+	return o
 }

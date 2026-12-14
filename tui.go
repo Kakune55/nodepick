@@ -5,10 +5,14 @@ import (
 	"fmt"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/metacubex/mihomo/component/dialer"
 	"io"
+	"net"
+	"nodepick/internal/motion"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -39,6 +43,14 @@ const (
 )
 
 type model struct {
+	profiles                                                        []localProfile
+	profilePos                                                      int
+	choosingProfile                                                 bool
+	nics                                                            []string
+	nicPos                                                          int
+	detail                                                          bool
+	manualBytes                                                     int64
+	dualOpts                                                        options
 	checking                                                        bool
 	checks                                                          map[int]string
 	w, h, state, focus, mode, pos, round, count, total, passed, tab int
@@ -55,12 +67,56 @@ type model struct {
 	stopping, stopped                                               bool
 }
 
+func localProfiles() []localProfile {
+	const app = "io.github.clash-verge-rev.clash-verge-rev"
+	home, _ := os.UserHomeDir()
+	config, _ := os.UserConfigDir() // %AppData%, ~/Library/Application Support, or XDG_CONFIG_HOME
+	var paths []string
+	if runtime.GOOS == "linux" {
+		data := os.Getenv("XDG_DATA_HOME")
+		if !filepath.IsAbs(data) {
+			data = filepath.Join(home, ".local", "share")
+		}
+		paths = append(paths, filepath.Join(data, app, "clash-verge.yaml"))
+	}
+	paths = append(paths, filepath.Join(config, app, "clash-verge.yaml"))
+	if runtime.GOOS == "linux" {
+		paths = append(paths, filepath.Join(home, ".var", "app", app, "data", app, "clash-verge.yaml"))
+	}
+	for _, root := range []string{config, filepath.Join(home, ".config")} {
+		for _, client := range []string{"mihomo", "clash"} {
+			paths = append(paths, filepath.Join(root, client, "config.yaml"), filepath.Join(root, client, "config.yml"))
+		}
+	}
+	var profiles []localProfile
+	seen := make(map[string]bool)
+	for _, path := range paths {
+		if !filepath.IsAbs(path) || seen[path] {
+			continue
+		}
+		seen[path] = true
+		dir := filepath.Dir(path)
+		verge := filepath.Base(path) == "clash-verge.yaml"
+		if usableProfile(path) {
+			name := filepath.Base(dir) + " / " + filepath.Base(path)
+			if verge {
+				name = "Clash Verge · 运行配置"
+			}
+			profiles = append(profiles, localProfile{name: name, path: path})
+		}
+		if verge {
+			profiles = append(profiles, vergeProfiles(dir)...)
+		}
+	}
+	return profiles
+}
+
 func newModel(src, filter string, o options) *model {
 	m := &model{w: 90, h: 25, base: o, opts: o, src: textinput.New(), pattern: textinput.New(), search: textinput.New()}
 	if src == "" {
-		path := filepath.Join(os.Getenv("APPDATA"), "io.github.clash-verge-rev.clash-verge-rev", "clash-verge.yaml")
-		if _, e := os.Stat(path); e == nil {
-			src = path
+		m.profiles = localProfiles()
+		if len(m.profiles) > 0 {
+			src = m.profiles[0].path
 		}
 	}
 	m.src.Prompt = ""
@@ -81,11 +137,16 @@ func newModel(src, filter string, o options) *model {
 		m.edit(1)
 	}
 	if o.dual {
-		m.mode = 3
+		m.dualOpts = o
 		m.base.dual = false
+		m.base.custom = false
 		m.base.shortlist, m.base.finalists, m.base.small, m.base.large = 12, 4, 64, 768
-	} else if !o.custom && o.small == 64 && o.large == 768 && o.shortlist == 12 && o.finalists == 4 {
 		m.preset(3)
+	} else {
+		m.dualOpts = dualPlan(o)
+		if !o.custom && o.small == 64 && o.large == 768 && o.shortlist == 12 && o.finalists == 4 {
+			m.preset(1)
+		}
 	}
 	return m
 }
@@ -94,23 +155,48 @@ func (m *model) resize() {
 	m.pattern.Width = m.src.Width
 	m.search.Width = m.src.Width
 }
+
+// Presets are ordered by test intensity. The original mode IDs also select
+// the sampling parameters in preset.
+var tiers = [...]struct {
+	mode int
+	name string
+}{{2, "Lite"}, {1, "Standard"}, {0, "Heavy"}, {3, "Max"}}
+
+func (m *model) tier() int {
+	for i, t := range tiers {
+		if t.mode == m.mode {
+			return i
+		}
+	}
+	return 0
+}
+
 func (m *model) preset(i int) {
 	m.mode = i
 	m.opts = m.base
 	m.opts.dual = false
 	switch i {
 	case 3:
-		m.opts = dualPlan(m.base)
+		m.opts = m.dualOpts
+		m.opts.allWeb = !m.opts.custom
+	case 0:
+		if !m.base.custom {
+			m.opts = dualPlan(m.base)
+			m.opts.allWeb = true
+			m.opts.finalists = 16
+			m.opts.deep = min(3, m.base.deep)
+		}
 	case 1:
-		m.opts.shortlist = 24
+		m.opts.allWeb = true
 		m.opts.finalists = 8
 		m.opts.small = 32
-		m.opts.large = 384
+		m.opts.large = 1024
 	case 2:
-		m.opts.shortlist = 8
-		m.opts.finalists = 3
+		m.opts.allWeb = true
+		m.opts.finalists = 4
 		m.opts.small = 32
-		m.opts.large = 384
+		m.opts.large = 512
 	}
 }
 func (m *model) edit(i int) {
@@ -129,6 +215,81 @@ func (m *model) edit(i int) {
 	}
 }
 func (m *model) Init() tea.Cmd { return nil }
+func (m *model) selectProfile(key string) {
+	if !m.choosingProfile {
+		m.profiles = localProfiles()
+		if len(m.profiles) == 0 {
+			m.msg = "未找到本地配置"
+			return
+		}
+		m.msg = ""
+		m.profilePos = 0
+		for i, p := range m.profiles {
+			if p.path == m.src.Value() {
+				m.profilePos = i
+				break
+			}
+		}
+		m.choosingProfile = true
+		return
+	}
+	switch key {
+	case "up", "k":
+		m.profilePos = max(0, m.profilePos-1)
+	case "down", "j":
+		m.profilePos = min(len(m.profiles)-1, m.profilePos+1)
+	case "enter":
+		m.src.SetValue(m.profiles[m.profilePos].path)
+		m.edit(0)
+		m.choosingProfile = false
+	case "esc", "p":
+		m.choosingProfile = false
+	}
+}
+
+func (m *model) selectNIC(key string) {
+	if m.nics == nil {
+		list, err := net.Interfaces()
+		if err != nil {
+			m.msg = "网卡读取失败"
+			return
+		}
+		m.msg = ""
+		m.nics = []string{""}
+		m.nicPos = 0
+		current := dialer.DefaultInterface.Load()
+		for _, nic := range list {
+			if nic.Flags&net.FlagUp == 0 || nic.Flags&net.FlagLoopback != 0 {
+				continue
+			}
+			if nic.Name == current {
+				m.nicPos = len(m.nics)
+			}
+			m.nics = append(m.nics, nic.Name)
+		}
+		return
+	}
+	switch key {
+	case "up", "k":
+		m.nicPos = max(0, m.nicPos-1)
+	case "down", "j":
+		m.nicPos = min(len(m.nics)-1, m.nicPos+1)
+	case "enter":
+		name := m.nics[m.nicPos]
+		if name != "" {
+			nic, err := net.InterfaceByName(name)
+			if err != nil || nic.Flags&net.FlagUp == 0 {
+				m.msg = "网卡已断开"
+				m.nics = nil
+				return
+			}
+		}
+		setOutboundInterface(name)
+		m.nics = nil
+	case "esc", "f2":
+		m.nics = nil
+	}
+}
 func launch(src, filter string, o options) int {
 	m := newModel(src, filter, o)
 	_, err := tea.NewProgram(m, tea.WithAltScreen()).Run()
@@ -181,13 +342,14 @@ func (m *model) load() tea.Cmd {
 }
 func wait(ch <-chan tea.Msg) tea.Cmd { return func() tea.Msg { return <-ch } }
 func clockTick() tea.Cmd {
-	return tea.Tick(250*time.Millisecond, func(t time.Time) tea.Msg { return tick(t) })
+	return tea.Tick(motion.FrameInterval, func(t time.Time) tea.Msg { return tick(t) })
 }
 func (m *model) startTest() tea.Cmd {
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
 	m.state = running
 	m.checks = nil
+	m.manualBytes = 0
 	m.start = time.Now()
 	m.elapsed = 0
 	m.stopping = false
@@ -213,6 +375,7 @@ func (m *model) startTest() tea.Cmd {
 	o.notify = func(p progress) { ch <- p }
 	go func() {
 		defer cancel()
+		o.historyPath = o.cachePath(b)
 		a, e := parseList(b, re, io.Discard)
 		if e == nil {
 			for i, n := range a {
@@ -239,9 +402,11 @@ func (m *model) Update(v tea.Msg) (tea.Model, tea.Cmd) {
 		if m.checks == nil {
 			m.checks = map[int]string{}
 		}
-		m.checks[x.id] = x.String()
+		m.manualBytes += x.Bytes
+		m.checks[x.id] = "四路  " + x.String()
 	case loaded:
 		m.checks = nil
+		m.manualBytes = 0
 		m.state = home
 		if !m.stopping {
 			if x.err != nil {
@@ -270,8 +435,10 @@ func (m *model) Update(v tea.Msg) (tea.Model, tea.Cmd) {
 			n := x.item
 			m.rows[n.id] = *n
 			m.count++
-			if n.Failure == "" && (n.Multi == nil || n.Multi.Mbps > 0) {
+			if n.Failure == "" && n.RepeatError == "" {
 				m.passed++
+			} else {
+				m.rows[n.id].failedRound = x.round + 1
 			}
 			delete(m.active, n.id)
 		}
@@ -306,7 +473,15 @@ func (m *model) Update(v tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
-		if m.focus == 0 && s == "d" && (m.state == ready || m.state == done) {
+		if m.state == home && (m.choosingProfile || (s == "p" && m.focus == 0 && m.nics == nil)) {
+			m.selectProfile(s)
+			return m, nil
+		}
+		if m.state == home && (m.nics != nil || s == "f2") {
+			m.selectNIC(s)
+			return m, nil
+		}
+		if m.focus == 0 && (s == "d" || s == "v" || s == "V") && (m.state == ready || m.state == done) {
 			rows := m.visible()
 			if len(rows) == 0 {
 				return m, nil
@@ -333,6 +508,17 @@ func (m *model) Update(v tea.Msg) (tea.Model, tea.Cmd) {
 				a[id].id = id
 				return verify(ctx, a[id], opts)
 			}
+		}
+		if m.detail {
+			switch s {
+			case "esc", "enter":
+				m.detail = false
+			case "up", "k":
+				m.pos = max(0, m.pos-1)
+			case "down", "j":
+				m.pos = min(len(m.visible())-1, m.pos+1)
+			}
+			return m, nil
 		}
 		if m.focus != 0 {
 			switch s {
@@ -381,9 +567,45 @@ func (m *model) Update(v tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				return m, nil
 			}
-			if (s == "m" || s == "tab") && (m.state == home || m.state == ready) {
-				m.preset([]int{3, 2, 0, 1}[m.mode])
+			if s == "b" && (m.state == home || m.state == ready) {
+				o := m.opts
+				switch o.budgetMiB {
+				case 16:
+					o.budgetMiB = 64
+				case 64:
+					o.budgetMiB = 256
+					if m.mode == 3 && !o.custom {
+						o.finalists = 96
+						if o.deep > 0 {
+							o.deep = 24
+						}
+					}
+				case 256:
+					if m.mode == 3 {
+						o.finalists, o.deep = m.dualOpts.finalists, m.dualOpts.deep
+					}
+					o.budgetMiB = 0
+				default:
+					o.budgetMiB = 16
+				}
+				if o.fit(1).finalists == 0 {
+					m.msg = "当前样本超过预算，请调整样本大小"
+					return m, nil
+				}
+				m.msg = ""
+				m.opts = o
 				return m, nil
+			}
+			if m.state == home || m.state == ready {
+				switch s {
+				case "m", "tab", "right", "shift+tab", "left":
+					delta := 1
+					if s == "left" || s == "shift+tab" {
+						delta = -1
+					}
+					m.preset(tiers[(m.tier()+delta+len(tiers))%len(tiers)].mode)
+					return m, nil
+				}
 			}
 			switch m.state {
 			case home:
@@ -400,7 +622,14 @@ func (m *model) Update(v tea.Msg) (tea.Model, tea.Cmd) {
 				switch s {
 				case "enter":
 					if m.state == ready {
+						if m.opts.fit(len(m.rows)).finalists == 0 {
+							m.msg = "预算不足"
+							return m, nil
+						}
 						return m, m.startTest()
+					}
+					if m.state == done && len(m.visible()) > 0 {
+						m.detail = true
 					}
 				case "r":
 					if m.state == done {
@@ -413,9 +642,16 @@ func (m *model) Update(v tea.Msg) (tea.Model, tea.Cmd) {
 				case "/":
 					m.edit(3)
 					m.pos = 0
-				case "tab":
+				case "tab", "shift+tab", "left", "right", "1", "2", "3", "4", "5":
 					if m.state == done {
-						m.tab = (m.tab + 1) % 5
+						switch s {
+						case "shift+tab", "left":
+							m.tab = (m.tab + 4) % 5
+						case "tab", "right":
+							m.tab = (m.tab + 1) % 5
+						default:
+							m.tab = int(s[0] - '1')
+						}
 						m.pos = 0
 					}
 				case "up", "k":
@@ -450,7 +686,7 @@ func (m *model) Update(v tea.Msg) (tea.Model, tea.Cmd) {
 func (m *model) visible() []node {
 	var a []node
 	for _, n := range m.rows {
-		if m.state == done && ((m.tab == 1 && !n.webEligible()) || (m.tab == 2 && !n.videoEligible()) || (m.tab == 3 && n.Pass != 3) || (m.tab == 4 && n.Failure == "")) {
+		if m.state == done && ((m.tab == 1 && !n.webEligible()) || (m.tab == 2 && !n.videoEligible()) || (m.tab == 3 && n.Pass != 3) || (m.tab == 4 && n.Failure == "" && n.RepeatError == "")) {
 			continue
 		}
 		if strings.Contains(strings.ToLower(n.Name), strings.ToLower(m.search.Value())) {
@@ -465,6 +701,9 @@ func (m *model) visible() []node {
 			}
 			if m.tab == 2 {
 				return x.VideoScore > y.VideoScore
+			}
+			if m.tab == 3 && x.Rate != y.Rate {
+				return x.Rate < y.Rate
 			}
 			if x.Pass != y.Pass {
 				return x.Pass > y.Pass

@@ -4,17 +4,20 @@ import (
 	"fmt"
 	tea "github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/metacubex/mihomo/component/dialer"
+	"nodepick/internal/motion"
 	"path/filepath"
 	"strings"
 )
 
 var (
-	mint     = tea.NewStyle().Foreground(tea.Color("43")).Bold(true)
-	dim      = tea.NewStyle().Foreground(tea.Color("245"))
-	gold     = tea.NewStyle().Foreground(tea.Color("215"))
-	bad      = tea.NewStyle().Foreground(tea.Color("203"))
-	selected = tea.NewStyle().Background(tea.Color("24")).Foreground(tea.Color("231")).Bold(true)
-	title    = tea.NewStyle().Background(tea.Color("43")).Foreground(tea.Color("16")).Bold(true)
+	mint        = tea.NewStyle().Foreground(tea.Color("43")).Bold(true)
+	dim         = tea.NewStyle().Foreground(tea.Color("245"))
+	gold        = tea.NewStyle().Foreground(tea.Color("215"))
+	bad         = tea.NewStyle().Foreground(tea.Color("203"))
+	roundColors = [...]tea.Style{bad, gold, tea.NewStyle().Foreground(tea.Color("111")), tea.NewStyle().Foreground(tea.Color("177"))}
+	selected    = tea.NewStyle().Background(tea.Color("24")).Foreground(tea.Color("231")).Bold(true)
+	title       = tea.NewStyle().Background(tea.Color("43")).Foreground(tea.Color("16")).Bold(true)
 )
 
 func cut(s string, w int) string { return ansi.Truncate(s, max(1, w), "…") }
@@ -22,27 +25,105 @@ func pad(s string, w int) string {
 	s = cut(s, w)
 	return s + strings.Repeat(" ", max(0, w-ansi.StringWidth(s)))
 }
-func (m *model) page() int { return max(1, m.h-12) }
-func (m *model) plan() string {
-	o := m.opts
-	name := []string{"原始参数", "均衡", "省流", "双榜"}[m.mode]
-	if o.dual {
-		name = "综合"
-	} else if m.mode == 0 && o.shortlist == 12 && o.finalists == 4 && o.small == 64 && o.large == 768 {
-		name = "大样本"
+func (m *model) showBreakdown() bool {
+	return m.state == done && !m.stopped && len(m.rows) > 0
+}
+
+func (m *model) page() int {
+	if m.showBreakdown() {
+		return max(1, m.h-14)
 	}
-	lim := len(m.rows)
-	if m.state == home || m.state == loading {
-		lim = o.shortlist
-		if o.dual {
-			return fmt.Sprintf("综合   每节点 %d KiB   大样 %d×2   四路前 %d 名", o.small, o.finalists, o.deepCount(lim))
+	return max(1, m.h-12)
+}
+
+// Each node contributes once, using the same terminal round as its row color.
+func (m *model) breakdown(width int) (string, string) {
+	var counts [5]int
+	for _, n := range m.rows {
+		r := m.exitRound(n)
+		if r == 0 && n.Pass < 3 {
+			continue
+		}
+		if r == 0 {
+			counts[4]++
+		} else {
+			counts[r-1]++
 		}
 	}
-	size := o.budget(lim) / 1024
-	if o.dual {
-		return fmt.Sprintf("综合 小样 %d 大样 %d×2 四路 %d 正文 ≤ %.2f MiB", min(lim, o.shortlist), min(lim, o.finalists), o.deepCount(lim), float64(size)/1024)
+	total, segments := 0, 0
+	for _, count := range counts {
+		total += count
+		if count > 0 {
+			segments++
+		}
 	}
-	return fmt.Sprintf("%s   %d × %d KiB  →  %d × %d KiB   正文 ≤ %.2f MiB", name, min(lim, o.shortlist), o.small, min(lim, o.finalists), o.large, float64(size)/1024)
+	labels := [...]string{"响应止步", "网页止步", "下载失败", "深测失败", "完成"}
+	short := [...]string{"响应", "网页", "下载", "深测", "完成"}
+	var bar strings.Builder
+	var full, compact []string
+	seen, used := 0, 0
+	for i, count := range counts {
+		if count == 0 {
+			continue
+		}
+		color := mint
+		if i < len(roundColors) {
+			color = roundColors[i]
+		}
+		// Round cumulative boundaries, reserving one cell per nonempty group.
+		seen += count
+		segments--
+		end := min(width-segments, max(used+1, (seen*width+total/2)/total))
+		bar.WriteString(color.Render(strings.Repeat("━", end-used)))
+		used = end
+		pct := 100 * float64(count) / float64(total)
+		full = append(full, color.Render(fmt.Sprintf("%s %d (%.1f%%)", labels[i], count, pct)))
+		compact = append(compact, color.Render(fmt.Sprintf("%s %.0f%%", short[i], pct)))
+	}
+	legend := strings.Join(full, "   ")
+	if ansi.StringWidth(legend) > width {
+		legend = strings.Join(compact, " ")
+	}
+	return bar.String(), legend
+}
+
+func (m *model) plan() string {
+	o := m.opts
+	i := m.tier()
+	bar := mint.Render(strings.Repeat("━━ ", i+1)) + dim.Render(strings.Repeat("── ", len(tiers)-i-1))
+	name := tiers[i].name
+	if m.mode == 0 && o.custom {
+		name = "Custom"
+	}
+	lim := len(m.rows)
+	if o.budgetMiB > 0 {
+		name += fmt.Sprintf(" %dM", o.budgetMiB)
+	}
+	if m.state == home || m.state == loading {
+		if o.allWeb {
+			plan := bar + gold.Render(name) + fmt.Sprintf("  全员网页 · 下载 %d×%gM", o.finalists, float64(o.large)/1024)
+			if o.deepCount(o.finalists) > 0 {
+				plan += fmt.Sprintf(" · 深测 %d×%gM", o.deepCount(o.finalists), float64(o.size(3))/(1<<20))
+			}
+			return plan
+		}
+		lim = o.shortlist
+	}
+	size := float64(o.budget(lim)) / (1 << 20)
+	o = o.fit(lim)
+	plan := bar + gold.Render(name) + fmt.Sprintf("  ≤ %.2f MiB", size)
+	var detail string
+	if o.dual {
+		detail = fmt.Sprintf("网页 %d · 下载 %d · 深测 %d", o.shortlist, o.finalists, o.deep)
+	} else if o.allWeb {
+		detail = fmt.Sprintf("网页 %d · 下载 %d", o.shortlist, o.finalists)
+	} else {
+		detail = fmt.Sprintf("%d × %d KiB → %d × %d KiB", o.shortlist, o.small, o.finalists, o.large)
+	}
+	if ansi.StringWidth(plan)+3+ansi.StringWidth(detail) <= m.w-4 {
+		plan += "   " + dim.Render(detail)
+	}
+	return plan
 }
 func ms(x float64) string {
 	if x <= 0 {
@@ -59,40 +140,80 @@ func rate(n node) string {
 	}
 	return fmt.Sprintf("%g", n.Rate)
 }
+
+func jitterText(n node) string {
+	if n.JitterMS == nil {
+		return "–"
+	}
+	if *n.JitterMS >= 100 {
+		return ms(*n.JitterMS)
+	}
+	return fmt.Sprintf("%.1f", *n.JitterMS)
+}
+
+func scoreText(x float64) string {
+	if x <= 0 {
+		return "–"
+	}
+	return fmt.Sprintf("%.1f", x)
+}
+func (m *model) exitRound(n node) int {
+	if m.state == ready || (m.state == running && m.active[n.id]) {
+		return 0
+	}
+	if n.failedRound != 0 {
+		return n.failedRound
+	}
+	if n.Pass < 3 && !m.stopped && (m.state == done || n.Pass <= m.round) {
+		return n.Pass
+	}
+	return 0
+}
+
 func (m *model) status(n node) string {
 	switch {
 	case m.state == ready:
 		return "待测"
 	case m.state == running && m.round == 3 && m.active[n.id]:
-		return "四路中"
-	case n.Multi != nil && n.Multi.Mbps <= 0:
-		return "四路失败"
-	case n.Multi != nil:
-		return fmt.Sprintf("%.1fMbps", n.Multi.Mbps)
+		return "深测中"
+	case m.state == running && m.active[n.id]:
+		return "待返回"
 	case n.Failure == "HTTP 429":
-		return "429 限流"
+		return fmt.Sprintf("%d·429 限流", n.failedRound)
 	case n.Failure != "":
-		return fmt.Sprintf("%d·%s", n.Pass+1, n.Failure)
+		return fmt.Sprintf("%d·%s", n.failedRound, n.Failure)
 	case n.RepeatError != "":
-		return "仅1次成功"
+		return "4·深测失败"
+	case n.Accelerating:
+		return "未跑满"
+	case n.DeepTested:
+		return "已深测"
 	case n.Pass == 3:
 		return "完成"
 	case m.stopped && m.state == done:
 		return "已中止"
-	case m.state == running && m.active[n.id]:
-		return "待返回"
 	case m.state == running && n.Pass > m.round:
 		return "通过"
 	case n.Pass == 0:
 		return "等待"
 	}
-	return fmt.Sprintf("%d 轮止步", n.Pass)
+	if n.Pass == 1 {
+		return fmt.Sprintf("响应 %.1f", n.Score)
+	}
+	return "未入围"
 }
+func nicName(name string) string {
+	if name == "" {
+		return "系统默认"
+	}
+	return label(name)
+}
+
 func (m *model) View() string {
 	if m.w < 54 || m.h < 15 {
 		return "NodePick  ·  请放大终端至 54 × 15 以上   Ctrl+C 退出"
 	}
-	w := min(m.w-4, 118)
+	w := min(m.w-4, 148)
 	lines := []string{}
 	line := func(s string) { lines = append(lines, "  "+cut(s, w)) }
 	rule := func() { line(dim.Render(strings.Repeat("─", w))) }
@@ -102,11 +223,56 @@ func (m *model) View() string {
 	} else if m.state == done && m.stopped {
 		step = "已取消"
 	}
-	line(title.Render(" NODEPICK ") + "  " + mint.Render(step) + "   " + dim.Render("2.7"))
+	if m.detail {
+		step = "节点详情"
+	}
+	if m.nics != nil {
+		step = "出站网卡"
+	} else if m.choosingProfile {
+		step = "本地配置"
+	}
+	line(title.Render(" NODEPICK ") + "  " + mint.Render(step) + "   " + dim.Render("2.8"))
 	rule()
 	if m.state == home || m.state == loading {
+		if m.nics != nil || m.choosingProfile {
+			pos, count := m.nicPos, len(m.nics)
+			if m.choosingProfile {
+				pos, count = m.profilePos, len(m.profiles)
+			}
+			limit := m.h - 5
+			start := max(0, pos-limit+1)
+			for i := start; i < min(start+limit, count); i++ {
+				var name string
+				if m.choosingProfile {
+					name = m.profiles[i].name
+					if m.profiles[i].current {
+						name = "[当前] " + name
+					}
+				} else {
+					name = nicName(m.nics[i])
+				}
+				if i == pos {
+					line(selected.Render(pad("› "+name, w)))
+				} else {
+					line("  " + name)
+				}
+			}
+			rule()
+			hint := "↑↓ 选择   Enter 确认   Esc 返回"
+			if !m.choosingProfile && m.nicPos > 0 {
+				hint += "   · 阿里 DoH"
+			}
+			line(hint)
+			return strings.Join(lines, "\n")
+		}
 		src := strings.Trim(m.src.Value(), " \"'")
 		summary := label(filepath.Base(src))
+		for _, p := range m.profiles {
+			if p.path == src {
+				summary = p.name
+				break
+			}
+		}
 		if strings.Contains(src, "://") || strings.Contains(src, "?") {
 			summary = "订阅链接（已隐藏）"
 			if strings.HasPrefix(src, "http://") {
@@ -124,17 +290,18 @@ func (m *model) View() string {
 			f = "全部节点"
 		}
 		line("")
-		line(mint.Render("订阅  ") + summary)
+		profileHint := "  p"
+		if m.focus != 0 {
+			profileHint = ""
+		}
+		line(mint.Render("订阅  ") + cut(summary, w-10) + dim.Render(profileHint))
 		line("")
 		line(mint.Render("过滤  ") + f)
 		line("")
-		line(gold.Render(m.plan()))
+		line(mint.Render("网卡  ") + nicName(dialer.DefaultInterface.Load()) + dim.Render("  F2"))
 		line("")
-		if m.opts.endpoint(1) == webObject {
-			line(dim.Render("综合模式先测所有候选的短资源，再复测大样。"))
-		} else {
-			line(dim.Render("先预览，确认后测速。预算不含订阅和协议开销。"))
-		}
+		line(m.plan())
+		line("")
 		rule()
 		if m.msg != "" {
 			line(bad.Render(m.msg))
@@ -144,11 +311,44 @@ func (m *model) View() string {
 		} else if m.focus > 0 {
 			line("Enter 预览   Tab 换栏   Ctrl+U 清空   Esc 返回")
 		} else {
-			line("Enter 预览   s 换订阅   / 过滤   Tab 模式   q 退出")
+			line("Enter 预览  ←→ 档位  b 预算  s 订阅  / 过滤  q 退出")
 		}
 		return strings.Join(lines, "\n")
 	}
 	a := m.visible()
+	if m.detail && len(a) > 0 {
+		n := a[min(m.pos, len(a)-1)]
+		line(mint.Render(n.Name))
+		line(fmt.Sprintf("%s  ·  %s×  ·  %.2f MiB  ·  %s", n.Kind, rate(n), float64(n.Bytes)/(1<<20), m.status(n)))
+		rule()
+		total := "–"
+		if n.Pass == 3 {
+			total = scoreText(n.Score)
+		}
+		line(fmt.Sprintf("综合 %s    网页 %s    下载 %s", total, scoreText(n.WebScore), scoreText(n.VideoScore)))
+		line(fmt.Sprintf("冷 %s ms    热 %s ms    抖动 %s ms", ms(n.MS[0]), ms(n.WarmMS), jitterText(n)))
+		line(fmt.Sprintf("网页 TTFB %s ms    下载 TTFB %s ms", ms(n.FirstMS[1]), ms(n.FirstMS[2])))
+		line(fmt.Sprintf("网页 %s ms    下载 %s ms    波动 %s", ms(n.MS[1]), ms(n.MS[2]), variationText(n)))
+		if n.Pass == 3 {
+			tail := "–"
+			if n.SteadyMiBs > 0 {
+				tail = speedText(n)
+			}
+			line(fmt.Sprintf("单路 %.2f MiB/s    后段 %s MiB/s", n.BodyMiBs[2], tail))
+		}
+		if n.RepeatError != "" {
+			line(bad.Render(n.RepeatError))
+		}
+		if m.checking {
+			line(gold.Render("四路测速中  ·  Esc 取消"))
+		} else if m.checks[n.id] != "" {
+			line(m.checks[n.id])
+		}
+		rule()
+		line("↑↓ 切换   v 四路 32MiB   Esc 返回")
+		return strings.Join(lines, "\n")
+	}
+	plan := m.opts.fit(len(m.rows))
 	var b int64
 	var cost float64
 	var win []*node
@@ -167,15 +367,17 @@ func (m *model) View() string {
 		}
 	}
 	if m.state == ready {
-		line(gold.Render(m.plan()))
-		line(fmt.Sprintf("将测试 %d 个节点   %d 个低倍率   请求限时 %s / 大样 %s", len(m.rows), cheap, m.opts.timeout, m.opts.limit(2)))
+		line(m.plan())
+		line(dim.Render(fmt.Sprintf("%d 个节点   %d 个低倍率", len(m.rows), cheap)))
 	} else {
 		if m.state == running {
-			width := min(24, w-32)
+			width := min(78, w-36)
 			v := width * m.count / max(1, m.total)
-			line(fmt.Sprintf("%d/%d  %s%s  %d/%d  通过 %d", m.round+1, m.opts.rounds(), mint.Render(strings.Repeat("━", v)), dim.Render(strings.Repeat("─", width-v)), m.count, m.total, m.passed))
+			filled := motion.Rainbow(width, v, int(m.elapsed/motion.FrameInterval))
+			stage := []string{"响应", "网页", "下载", "深测"}[m.round]
+			line(fmt.Sprintf("%d/%d %s  %s%s  %d/%d  通过 %d", m.round+1, plan.rounds(), stage, filled, dim.Render(strings.Repeat("─", width-v)), m.count, m.total, m.passed))
 		} else if m.stopped {
-			line(gold.Render("已取消，保留已完成的测量"))
+			line(gold.Render("已停止"))
 		} else {
 			web, video := boards(candidates)
 			pick := func(a []*node) string {
@@ -193,36 +395,72 @@ func (m *model) View() string {
 			}
 			line(head)
 		}
-		line(fmt.Sprintf("%.1fs   正文 %.3f MiB   倍率折算 %.3f MiB", m.elapsed.Seconds(), float64(b)/(1<<20), cost/(1<<20)))
+		stats := fmt.Sprintf("%.1fs   %.2f / %.2f MiB", m.elapsed.Seconds(), float64(b)/(1<<20), float64(m.opts.budget(len(m.rows)))/(1<<20))
+		if m.manualBytes > 0 {
+			stats += fmt.Sprintf("   四路 +%.2f MiB", float64(m.manualBytes)/(1<<20))
+		} else {
+			stats += fmt.Sprintf("   折算 %.2f MiB", cost/(1<<20))
+		}
+		line(dim.Render(stats))
+		if m.showBreakdown() {
+			bar, legend := m.breakdown(w)
+			line(bar)
+			line(legend)
+		}
 	}
 	if m.focus == 3 {
 		line(m.search.View())
 	} else {
 		tab := "全部"
 		if m.state == done {
-			tab = []string{"全部", "网页 / AI", "下载 / 视频", "入围", "失败"}[m.tab]
+			var labels []string
+			for i, name := range []string{"全部", "网页", "下载", "省流", "失败"} {
+				label := fmt.Sprintf("%d%s", i+1, name)
+				if i == m.tab {
+					label = title.Render(" " + label + " ")
+				} else {
+					label = dim.Render(label)
+				}
+				labels = append(labels, label)
+			}
+			tab = strings.Join(labels, "  ")
 		}
-		line(dim.Render(fmt.Sprintf("%s  %d / %d   %s", tab, min(m.pos+1, len(a)), len(a), m.search.Value())))
+		line(tab + dim.Render(fmt.Sprintf("   %d/%d  %s", min(m.pos+1, len(a)), len(a), m.search.Value())))
 	}
-	wide := w >= 70
-	nw := w - 32
-	if wide {
-		nw = w - 54
+	// Reserve room for the node and status. Narrow terminals keep the active score.
+	allScores := w >= 62
+	cols := []struct {
+		label string
+		width int
+		show  bool
+	}{
+		{"倍率", 4, w >= 70}, {"冷", 5, w >= 84}, {"热", 5, true},
+		{"抖动", 5, true}, {"TTFB", 5, w >= 76},
+		{"网页", 5, allScores || m.tab == 1}, {"下载", 5, allScores || m.tab == 2},
+		{"综合", 5, allScores || (m.tab != 1 && m.tab != 2)},
+		{"MiB/s", 6, true}, {"波动", 5, w >= 90},
 	}
-	row := func(name, rt, p, q, r, sc, speed, state string) string {
-		right := func(s string, w int) string { return strings.Repeat(" ", max(0, w-ansi.StringWidth(s))) + s }
-		if wide {
-			return strings.Join([]string{pad(name, nw), right(rt, 4), right(p, 5), right(q, 5), right(r, 5), right(sc, 5), right(speed, 6), state}, " ")
+	nw := w - 13
+	for _, c := range cols {
+		if c.show {
+			nw -= c.width + 1
 		}
-		return strings.Join([]string{pad(name, nw), right(q, 5), right(sc, 5), right(speed, 6), state}, " ")
 	}
-	titleScore := "得分"
-	if m.tab == 1 {
-		titleScore = "网页"
-	} else if m.tab == 2 {
-		titleScore = "下载"
+	row := func(name, state string, values ...string) string {
+		cells := []string{pad(name, nw)}
+		for i, c := range cols {
+			if !c.show {
+				continue
+			}
+			v := c.label
+			if values != nil {
+				v = values[i]
+			}
+			cells = append(cells, strings.Repeat(" ", max(0, c.width-ansi.StringWidth(v)))+v)
+		}
+		return strings.Join(append(cells, state), " ")
 	}
-	line(dim.Render("  " + row("节点", "倍率", "冷", "热", "TTFB", titleScore, "MiB/s", "状态")))
+	line(dim.Render("  " + row("节点", "状态")))
 	pos := max(0, min(m.pos, len(a)-1))
 	start := max(0, pos-m.page()+1)
 	for i := start; i < start+m.page(); i++ {
@@ -235,37 +473,30 @@ func (m *model) View() string {
 			continue
 		}
 		n := a[i]
-		sc, speed := "–", "–"
+		sc := "–"
 		if m.state == ready {
-			n.MS = [3]float64{}
-			n.FirstMS = [3]float64{}
-			n.WarmMS = 0
-			n.Pass = 0
+			n = node{Name: n.Name, Rate: n.Rate, Known: n.Known}
 		}
 		if n.Pass == 3 {
 			sc = fmt.Sprintf("%.1f", n.Score)
-			speed = speedText(n)
 		}
-		ttfb := downloadTTFB(n)
+		ttfb := n.FirstMS[1]
 		status := m.status(n)
-		if m.tab == 1 {
-			sc = fmt.Sprintf("%.1f", n.WebScore)
-			ttfb = n.FirstMS[1]
-			speed = "–"
-			if n.BodyMiBs[1] > 0 {
-				speed = fmt.Sprintf("%.2f", n.BodyMiBs[1])
-			}
+		if m.tab == 1 && n.Pass == 2 {
 			status = "已测"
 		}
 		if m.tab == 2 {
-			sc = fmt.Sprintf("%.1f", n.VideoScore)
-			status = n.steadyLabel()
+			ttfb = n.FirstMS[2]
+			if !n.Accelerating && !n.DeepTested && n.RepeatError == "" {
+				status = n.steadyLabel()
+			}
 		}
-		s := row(n.Name, rate(n), ms(n.MS[0]), ms(n.WarmMS), ms(ttfb), sc, speed, status)
+		s := row(n.Name, status, rate(n), ms(n.MS[0]), ms(n.WarmMS), jitterText(n), ms(ttfb),
+			scoreText(n.WebScore), scoreText(n.VideoScore), sc, speedText(n), variationText(n))
 		if i == pos {
 			s = selected.Render(pad("› "+s, w))
-		} else if m.state != ready && m.tab != 1 && n.Failure != "" {
-			s = "  " + bad.Render(s)
+		} else if r := m.exitRound(n); m.tab != 1 && r > 0 {
+			s = "  " + roundColors[r-1].Render(s)
 		} else if n.Pass == 3 {
 			s = "  " + mint.Render(s)
 		} else {
@@ -276,42 +507,15 @@ func (m *model) View() string {
 	rule()
 	if len(a) > 0 {
 		n := a[pos]
-		detail := n.Name + "  ·  " + n.Kind
-		if m.state != ready && n.Pass > 0 {
-			detail = fmt.Sprintf("冷 %s  热 %s  小样 %s  大样 %s ms  ·  ", ms(n.MS[0]), ms(n.WarmMS), ms(n.MS[1]), ms(n.MS[2])) + detail
-		}
-		line(detail)
-		info := fmt.Sprintf("倍率 %s   %s", rate(n), m.status(n))
-		if m.state == done && m.tab == 1 {
-			info = "网页响应  " + rate(n) + "×"
-		}
+		line(n.Name + "  ·  " + n.Kind)
+		info := fmt.Sprintf("%s×   %s", rate(n), m.status(n))
 		if m.state != ready {
-			if n.WarmFailure != "" {
-				info += "  热测" + n.WarmFailure
+			if n.webEligible() {
+				info += fmt.Sprintf("   网页 %.1f", n.WebScore)
 			}
-			if n.Retried {
-				info += "  已重试"
+			if n.videoEligible() {
+				info += fmt.Sprintf("   下载 %.1f   波动 %s", n.VideoScore, variationText(n))
 			}
-			if n.Pass >= 2 {
-				idx := n.Pass - 1
-				if m.tab == 1 {
-					idx = 1
-				}
-				reuse := "重连"
-				if n.Reused[idx] {
-					reuse = "复用"
-				}
-				info += fmt.Sprintf("  TTFB %s ms · %s", ms(n.FirstMS[idx]), reuse)
-			}
-			if n.Pass == 3 && m.tab != 1 {
-				if n.SteadyMiBs > 0 {
-					info += fmt.Sprintf("  全段 %.2f · 后段 %.2f MiB/s", n.BodyMiBs[2], n.SteadyMiBs)
-				}
-				info += "  波动 " + variationText(n)
-			}
-		}
-		if n.Multi != nil && m.state != ready && m.tab != 1 {
-			info = "四路 " + n.Multi.String()
 		}
 		if m.checking {
 			info = "四路测速中  ·  上限 32 MiB  ·  Esc 取消"
@@ -327,15 +531,15 @@ func (m *model) View() string {
 		line(bad.Render(m.msg))
 	}
 	if m.focus == 3 {
-		line("Enter 保留查找   Esc 清空   仅影响显示")
+		line("Enter 确认   Esc 清空")
 	} else {
 		switch m.state {
 		case ready:
-			line(mint.Render("Enter 开测") + "   d 四路 32MiB   Tab 模式   Esc 返回   q 退出")
+			line(mint.Render("Enter 开测") + "  ←→ 档位  b 预算  v 四路 32MiB  Esc 返回")
 		case running:
 			line("Esc 停止   ↑↓ 浏览   / 查找   q 退出")
 		case done:
-			line("d 四路 32MiB   Tab 切榜   / 查找   r 重测   Esc 返回   q 退出")
+			line("Enter 详情  Tab 切榜  / 查找  r 重测  q 退出")
 		}
 	}
 	return strings.Join(lines, "\n")

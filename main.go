@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"github.com/charmbracelet/x/term"
 	"github.com/metacubex/mihomo/component/dialer"
+	"github.com/metacubex/mihomo/component/resolver"
+	"github.com/metacubex/mihomo/dns"
 	L "github.com/metacubex/mihomo/log"
 	"net"
 	"os"
@@ -15,17 +17,33 @@ import (
 	"time"
 )
 
+// Change both settings together, before creating any node connections. The
+// system resolver may be reachable only through TUN, or return fake IPs.
+func setOutboundInterface(name string) {
+	dialer.DefaultInterface.Store(name)
+	if name == "" {
+		resolver.ProxyServerHostResolver = nil
+		return
+	}
+	// An IP literal avoids bootstrapping DoH through the same broken DNS path.
+	resolver.ProxyServerHostResolver = dns.NewResolver(dns.Config{
+		Main: []dns.NameServer{{Net: "https", Addr: "https://223.5.5.5/dns-query"}},
+	}).Resolver
+}
+
 func main() { os.Exit(cli()) }
 func cli() int {
 	L.SetLevel(L.SILENT)
 	var o options
-	flag.IntVar(&o.deep, "deep", 5, "综合模式四路决赛名额，0 关闭")
+	flag.IntVar(&o.deep, "deep", 6, "综合模式单路深测名额，0 关闭")
+	flag.IntVar(&o.budgetMiB, "budget", 0, "正文预算 MiB，自动缩减候选数，0 使用模式默认值")
+	flag.BoolVar(&o.noHistory, "no-history", false, "不读写综合模式的本地历史成绩")
 	verifyOnly := flag.Bool("verify", false, "单节点四连接复测，需用 -filter 选中一个节点")
-	dual := flag.Bool("dual", false, "综合模式，最多 500 个小样 + 64 个节点各两次大样")
-	iface := flag.String("interface", "", "可选，指定节点出站网卡，例如 以太网（不接管系统 DNS）")
+	dual := flag.Bool("dual", false, "综合模式，默认 500 个网页样本、24 个下载样本、6 个单路深测")
+	iface := flag.String("interface", "", "节点出站网卡，指定后用阿里 DoH 解析节点域名")
 	plain := flag.Bool("cli", false, "纯文本输出")
 	ui := flag.Bool("tui", false, "启动交互界面（可不传订阅）")
-	flag.IntVar(&o.reserve, "reserve", 2, "低倍率保留名额，第二轮最多 2，第三轮最多 1，0 关闭")
+	flag.IntVar(&o.reserve, "reserve", 2, "低倍率保留名额，最多 2，0 关闭")
 	flag.IntVar(&o.workers, "j", 6, "首轮并发数 (1–16)")
 	flag.IntVar(&o.shortlist, "top", 12, "第二轮候选上限")
 	flag.IntVar(&o.finalists, "final", 4, "第三轮候选上限")
@@ -38,7 +56,7 @@ func cli() int {
 	dry := flag.Bool("dry-run", false, "只解析并估算，不连接节点")
 	js := flag.Bool("json", false, "标准输出改为 JSON（含失败、淘汰记录）")
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "NodePick 2.7  •  四轮节点优选\n用法  nodepick [选项] <订阅链接 | 文件 | ->\n也可通过 NODEPICK_SUB 环境变量提供链接。选项放在订阅前。")
+		fmt.Fprintln(os.Stderr, "NodePick 2.8  •  单路节点优选\n用法  nodepick [选项] <订阅链接 | 文件 | ->\n也可通过 NODEPICK_SUB 环境变量提供链接。选项放在订阅前。")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -82,7 +100,11 @@ func cli() int {
 			fmt.Fprintln(os.Stderr, "网卡不存在或未连接")
 			return 2
 		}
-		dialer.DefaultInterface.Store(nic.Name)
+		setOutboundInterface(nic.Name)
+	}
+	if o.budgetMiB < 0 || o.budgetMiB > 1<<20 || o.fit(1).finalists == 0 {
+		fmt.Fprintln(os.Stderr, "正文预算须能容纳至少一组网页和下载样本")
+		return 2
 	}
 	if interactive {
 		// Respect explicitly supplied shortlist and size flags even at their default values.
@@ -137,6 +159,7 @@ func cli() int {
 	start := time.Now()
 	var out []*node
 	if !*dry {
+		o.historyPath = o.cachePath(b)
 		out = tournament(all, o, (*node).run)
 	}
 	var sum int64
@@ -175,11 +198,6 @@ func cli() int {
 					rate = fmt.Sprintf("%g", n.Rate)
 				}
 				fmt.Printf("%3d   %5.1f  %7.0f  %7s  %7s  %6s  %6s  %6s  %s\n", i+1, n.Score, n.MS[0], ms(n.WarmMS), ms(downloadTTFB(*n)), speedText(*n), variationText(*n), rate, n.Name)
-			}
-			for _, n := range out {
-				if n.Multi != nil {
-					fmt.Printf("四路  %s  %s\n", n.Name, n.Multi.String())
-				}
 			}
 			fmt.Printf("\n综合优先  %s\n省流优先  %s\n", fast, value)
 		}

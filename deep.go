@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"sort"
 )
 
 func (o options) deepCount(count int) int {
@@ -19,25 +20,38 @@ func (o options) rounds() int {
 	return 3
 }
 
-func (n *node) applyMulti(v verification) {
-	n.Multi = &v
-	n.Bytes += v.Bytes
-	if v.Mbps <= 0 {
-		return
+func deepCandidates(a []*node, k int) []*node {
+	bySpeed := append([]*node(nil), a...)
+	sort.SliceStable(bySpeed, func(i, j int) bool { return bySpeed[i].downloadSpeed() > bySpeed[j].downloadSpeed() })
+	out := []*node{a[0]}
+	seen := map[*node]bool{a[0]: true}
+	for _, n := range bySpeed {
+		if len(out) >= 1+k/3 {
+			break
+		}
+		if !seen[n] && n.Accelerating {
+			out = append(out, n)
+			seen[n] = true
+		}
 	}
-	speed := v.Mbps / 8.388608
-	weight := .55 * float64(v.Streams) / 4
-	n.VideoScore += (100*speed/(speed+2) - n.VideoScore) * weight
-	n.Score = n.gradeCombined()
+	for _, n := range bySpeed {
+		if len(out) >= k {
+			break
+		}
+		if !seen[n] {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
-func deepRound(a []*node, o options, log io.Writer) []*node {
+func deepRound(a []*node, o options, log io.Writer, run func(*node, options, int)) []*node {
 	ctx := o.ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	finalists := a[:o.deepCount(len(a))]
-	fmt.Fprintf(log, "[4/4] 四路复测 · 综合前 %d 名 · 逐个测试\n", len(finalists))
+	finalists := deepCandidates(a, o.deepCount(len(a)))
+	fmt.Fprintf(log, "[4/4] 单路深测 · %d 个节点 · 逐个测试\n", len(finalists))
 	if o.notify != nil {
 		ids := make([]int, len(finalists))
 		for i, n := range finalists {
@@ -49,8 +63,7 @@ func deepRound(a []*node, o options, log io.Writer) []*node {
 		if ctx.Err() != nil {
 			break
 		}
-		v := verify(ctx, n, o)
-		n.applyMulti(v)
+		run(n, o, 3)
 		if o.notify != nil {
 			cp := *n
 			cp.proxy = nil

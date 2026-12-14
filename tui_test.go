@@ -29,12 +29,11 @@ func TestPreviewAndFailure(t *testing.T) {
 	enter := tea.KeyMsg{Type: tea.KeyEnter}
 	_, cmd := m.Update(enter)
 	m.Update(cmd())
-	if m.state != ready || len(m.rows) != 1 || m.opts.finalists != 64 || !m.opts.dual {
+	if m.state != ready || len(m.rows) != 1 || m.opts.finalists != 8 || !strings.Contains(m.View(), "Standard") {
 		t.Fatal(m.View())
 	}
-	m.Update(tea.KeyMsg{Type: tea.KeyTab})
-	m.Update(tea.KeyMsg{Type: tea.KeyTab})
-	if m.opts.finalists != 3 {
+	m.Update(tea.KeyMsg{Type: tea.KeyLeft})
+	if m.opts.budget(61) != (61*32+4*512)<<10 {
 		t.Fatal(m.opts)
 	}
 	m.Update(enter)
@@ -54,6 +53,32 @@ func TestPreviewAndFailure(t *testing.T) {
 		t.Fatal(m.state)
 	}
 }
+func TestLiteWebCoverage(t *testing.T) {
+	m := newModel("local", ".*", defaults())
+	m.preset(2)
+	nodes := make([]*node, 61)
+	for i := range nodes {
+		nodes[i] = &node{id: i, Rate: 1}
+	}
+	out := tournament(nodes, m.opts, func(n *node, o options, r int) {
+		if r == 0 && n.id%2 == 0 {
+			n.Failure = "超时"
+			return
+		}
+		n.Failure = ""
+		n.Pass = r + 1
+		n.Bytes += o.size(r)
+	})
+	for _, n := range nodes {
+		if n.Pass < 2 || n.Bytes < 32<<10 {
+			t.Fatalf("node %d missed web test", n.id)
+		}
+	}
+	if len(out) != 4 {
+		t.Fatalf("got %d download results", len(out))
+	}
+}
+
 func TestLayoutAndPrivacy(t *testing.T) {
 	m := newModel("https://example.com/token123", "", defaults())
 	if strings.Contains(m.View(), "token123") {
@@ -111,14 +136,57 @@ func TestLiveTournament(t *testing.T) {
 		n.Pass = r + 1
 		n.MS[r] = 100 + float64(n.id)
 		n.Bytes += o.size(r)
-		n.Score = n.quality(r)
+		n.Score = n.responsePoints()
 	})
 	close(events)
 	for x := range events {
 		m.Update(x)
 	}
 	m.Update(finished{})
-	if len(out) != 30 || m.count != 30 || m.round != 2 || m.passed != 30 || m.visible()[0].Name != "0" || !strings.Contains(m.View(), "37.500") {
+	if len(out) != 8 || m.count != 8 || m.round != 2 || m.passed != 8 || m.visible()[0].Name != "0" || !strings.Contains(m.View(), "8.94") || !strings.Contains(m.View(), "网页止步 22 (73.3%)") {
+		t.Fatal(m.View())
+	}
+}
+func TestTierCoverageAndBudget(t *testing.T) {
+	o := defaults()
+	o.deep = 6
+	m := newModel("local", ".*", o)
+	m.state = ready
+	m.rows = make([]node, 61)
+	m.preset(3)
+	for _, want := range []struct{ downloads, deep int }{{4, 0}, {8, 0}, {16, 3}, {24, 6}} {
+		m.Update(tea.KeyMsg{Type: tea.KeyTab})
+		mode := m.mode
+		plan := m.opts.fit(len(m.rows))
+		if plan.shortlist != len(m.rows) || plan.finalists != want.downloads || plan.deep != want.deep {
+			t.Fatal(m.plan())
+		}
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'b'}})
+		if m.mode != mode || m.opts.budget(61) > 16<<20 || m.opts.fit(61).shortlist != 61 {
+			t.Fatal(m.plan())
+		}
+	}
+}
+
+func TestBudgetAndDetailKeys(t *testing.T) {
+	o := defaults()
+	o.deep = 6
+	m := newModel("local", ".*", o)
+	m.state = ready
+	m.rows = []node{{Name: "A", Pass: 3, VideoScore: 20}, {Name: "B", Pass: 3, VideoScore: 90}}
+	key := func(s string) { m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s)}) }
+	key("b")
+	if m.opts.budget(500) > 16<<20 || !strings.Contains(m.View(), "16M") {
+		t.Fatal(m.View())
+	}
+	m.state = done
+	key("3")
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if !m.detail || !strings.Contains(m.View(), "90.0") {
+		t.Fatal(m.View())
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.detail || m.tab != 2 || m.state != done {
 		t.Fatal(m.View())
 	}
 }
