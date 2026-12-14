@@ -1,0 +1,25 @@
+# Go build and test output
+/nodepick
+*.exe
+*.test
+*.out
+coverage.html
+/bin/
+/dist/
+*.zip
+
+# Local subscriptions and benchmark exports
+/.env
+/.env.*
+/*.yaml
+/*.yml
+/*.json
+/*.txt
+/*.log
+/local/
+
+# Editor and OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
