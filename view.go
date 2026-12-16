@@ -231,6 +231,32 @@ func (m *model) View() string {
 	} else if m.choosingProfile {
 		step = "本地配置"
 	}
+	if m.clash.menu != nil {
+		c := m.clash
+		line(title.Render(" Clash 策略组 "))
+		if c.pending != "" {
+			line("切换到 " + c.pending)
+		} else {
+			line("选择要控制的组，不切换节点")
+		}
+		rule()
+		start := max(0, c.cursor-m.h+6)
+		for i := start; i < min(len(c.menu), start+m.h-5); i++ {
+			k := c.menu[i]
+			text := label(k) + " → " + label(c.groups[k].Now)
+			if i == c.cursor {
+				line(selected.Render("> " + text))
+			} else {
+				line("  " + text)
+			}
+		}
+		rule()
+		line("↑↓ 选择   Enter 确认   Esc 取消")
+		return strings.Join(lines, "\n")
+	}
+	if m.state == ready || m.state == done {
+		step += "  " + m.clash.status()
+	}
 	line(title.Render(" NODEPICK ") + "  " + mint.Render(step) + "   " + dim.Render(version))
 	rule()
 	if m.state == home || m.state == loading {
@@ -318,7 +344,7 @@ func (m *model) View() string {
 	a := m.visible()
 	if m.detail && len(a) > 0 {
 		n := a[min(m.pos, len(a)-1)]
-		line(mint.Render(n.Name))
+		line(mint.Render(m.clash.display(n.Name)))
 		line(fmt.Sprintf("%s  ·  %s×  ·  %.2f MiB  ·  %s", n.Kind, rate(n), float64(n.Bytes)/(1<<20), m.status(n)))
 		rule()
 		total := "–"
@@ -345,7 +371,7 @@ func (m *model) View() string {
 			line(m.checks[n.id])
 		}
 		rule()
-		line("↑↓ 切换   v 四路 32MiB   Esc 返回")
+		line("空格切换  g 选组  v 四路 32MiB   Esc 返回")
 		return strings.Join(lines, "\n")
 	}
 	plan := m.opts.fit(len(m.rows))
@@ -491,7 +517,7 @@ func (m *model) View() string {
 				status = n.steadyLabel()
 			}
 		}
-		s := row(n.Name, status, rate(n), ms(n.MS[0]), ms(n.WarmMS), jitterText(n), ms(ttfb),
+		s := row(m.clash.display(n.Name), status, rate(n), ms(n.MS[0]), ms(n.WarmMS), jitterText(n), ms(ttfb),
 			scoreText(n.WebScore), scoreText(n.VideoScore), sc, speedText(n), variationText(n))
 		if i == pos {
 			s = selected.Render(pad("› "+s, w))
@@ -535,11 +561,11 @@ func (m *model) View() string {
 	} else {
 		switch m.state {
 		case ready:
-			line(mint.Render("Enter 开测") + "  ←→ 档位  b 预算  v 四路 32MiB  Esc 返回")
+			line(mint.Render("Enter 开测") + "  空格切换  g 选组  ←→ 档位  b 预算  Esc 返回")
 		case running:
 			line("Esc 停止   ↑↓ 浏览   / 查找   q 退出")
 		case done:
-			line("Enter 详情  Tab 切榜  / 查找  r 重测  q 退出")
+			line("空格切换  g 选组  Enter 详情  Tab 切榜  / 查找  r 重测  q 退出")
 		}
 	}
 	return strings.Join(lines, "\n")

@@ -43,6 +43,7 @@ const (
 )
 
 type model struct {
+	clash                                                           clashState
 	profiles                                                        []localProfile
 	profilePos                                                      int
 	choosingProfile                                                 bool
@@ -67,7 +68,7 @@ type model struct {
 	stopping, stopped                                               bool
 }
 
-func localProfiles() []localProfile {
+func configPaths() []string {
 	const app = "io.github.clash-verge-rev.clash-verge-rev"
 	home, _ := os.UserHomeDir()
 	config, _ := os.UserConfigDir() // %AppData%, ~/Library/Application Support, or XDG_CONFIG_HOME
@@ -88,6 +89,10 @@ func localProfiles() []localProfile {
 			paths = append(paths, filepath.Join(root, client, "config.yaml"), filepath.Join(root, client, "config.yml"))
 		}
 	}
+	return paths
+}
+func localProfiles() []localProfile {
+	paths := configPaths()
 	var profiles []localProfile
 	seen := make(map[string]bool)
 	for _, path := range paths {
@@ -396,6 +401,22 @@ func (m *model) Update(v tea.Msg) (tea.Model, tea.Cmd) {
 		m.w = x.Width
 		m.h = x.Height
 		m.resize()
+	case discovered:
+		return m, m.receiveClash(x)
+	case switched:
+		c := &m.clash
+		c.writing = false
+		if x.err != nil {
+			c.notice = x.err.Error()
+			c.client = nil
+			c.groups = nil
+			return m, nil
+		}
+		g := c.groups[x.group]
+		g.Now = x.name
+		c.groups[x.group] = g
+		c.notice = "已切换 · " + label(x.group) + " → " + x.name
+		return m, nil
 	case verification:
 		m.checking = false
 		m.cancel()
@@ -418,6 +439,8 @@ func (m *model) Update(v tea.Msg) (tea.Model, tea.Cmd) {
 				m.tab = 0
 				m.search.Reset()
 				m.state = ready
+				m.clash = clashState{seq: m.clash.seq, selected: m.clash.selected}
+				return m, m.refreshClash(false, "")
 			}
 		}
 		m.stopping = false
@@ -459,6 +482,9 @@ func (m *model) Update(v tea.Msg) (tea.Model, tea.Cmd) {
 			m.msg = x.err.Error()
 		}
 	}
+	if _, ok := v.(finished); ok {
+		return m, m.refreshClash(false, "")
+	}
 	if k, ok := v.(tea.KeyMsg); ok {
 		s := k.String()
 		if s == "ctrl+c" || (m.focus == 0 && s == "q") {
@@ -466,6 +492,12 @@ func (m *model) Update(v tea.Msg) (tea.Model, tea.Cmd) {
 				m.cancel()
 			}
 			return m, tea.Quit
+		}
+		if m.clash.writing {
+			return m, nil
+		}
+		if !m.checking && m.focus == 0 && (m.state == ready || m.state == done) && (s == " " || s == "g" || m.clash.menu != nil) {
+			return m, m.clashKey(s)
 		}
 		if m.checking {
 			if s == "esc" {
