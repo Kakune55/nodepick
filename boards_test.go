@@ -12,7 +12,7 @@ import (
 func TestDualBoards(t *testing.T) {
 	o := dualPlan(defaults())
 	o.download = defaultDownload
-	if o.endpoint(1) != webObject || o.limit(2) != 18*time.Second || o.budget(61) != (61*32+24*1024)<<10 {
+	if o.endpoint(1) != webObject || o.limit(2) != 4*time.Second || o.budget(61) != (61*32+24*1024)<<10 {
 		t.Fatal(o)
 	}
 	a := &node{Name: "web", Pass: 2, WebScore: 90, Failure: "HTTP 429"}

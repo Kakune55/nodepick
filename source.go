@@ -66,11 +66,16 @@ func inputCtx(ctx context.Context, src string) ([]byte, error) {
 	return bytes.TrimSpace(bytes.TrimPrefix(b, []byte{239, 187, 191})), nil
 }
 
-var rateRE = regexp.MustCompile("(?i)([0-9]+[.][0-9]+|[0-9]+)\\s*(?:倍|×|x\\b)")
+var ratePrefixRE = regexp.MustCompile(`(?i)(?:^|[^a-z0-9.])[xｘ×✕]\s*([0-9]+(?:\.[0-9]+)?)(?:$|[^a-z0-9.])`)
+var rateRE = regexp.MustCompile(`(?i)([0-9]+(?:\.[0-9]+)?)\s*(?:倍|[×✕ｘ]|x\b)`)
 var metaRE = regexp.MustCompile("(?i)剩余流量|套餐到期|重置时间|距离下次|订阅到期|流量重置|官网地址|过期时间")
 
 func multiplier(s string) (float64, bool) {
-	m := rateRE.FindStringSubmatch(s)
+	// Prefer the explicit prefix in names like "Y05 | x0.01" or "05 × 0.8".
+	m := ratePrefixRE.FindStringSubmatch(s)
+	if m == nil {
+		m = rateRE.FindStringSubmatch(s)
+	}
 	if len(m) > 1 {
 		v, e := strconv.ParseFloat(m[1], 64)
 		if e == nil && v >= 0 && v <= 1000 {
