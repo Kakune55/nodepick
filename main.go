@@ -46,12 +46,12 @@ func cli() int {
 	plain := flag.Bool("cli", false, "纯文本输出")
 	ui := flag.Bool("tui", false, "启动交互界面（可不传订阅）")
 	flag.IntVar(&o.reserve, "reserve", 2, "低倍率保留名额，最多 2，0 关闭")
-	flag.IntVar(&o.workers, "j", 6, "首轮并发数 (1–16)")
+	flag.IntVar(&o.workers, "j", 12, "首轮并发数 (1–16)")
 	flag.IntVar(&o.shortlist, "top", 12, "第二轮候选上限")
 	flag.IntVar(&o.finalists, "final", 4, "第三轮候选上限")
 	flag.IntVar(&o.small, "small", 64, "第二轮每节点 KiB")
 	flag.IntVar(&o.large, "large", 768, "第三轮每节点 KiB")
-	flag.DurationVar(&o.timeout, "timeout", 5*time.Second, "每个请求的超时时间")
+	flag.DurationVar(&o.timeout, "timeout", 0, "统一覆盖各阶段请求超时，如 5s")
 	flag.StringVar(&o.ping, "ping", "https://cp.cloudflare.com/generate_204", "首轮 HTTPS 地址，必须返回 204")
 	flag.StringVar(&o.download, "download", defaultDownload, "下载地址，{bytes} 替换成目标字节数")
 	filter := flag.String("filter", ".*", "按名称筛选，Go 正则")
@@ -95,7 +95,7 @@ func cli() int {
 		return 2
 	}
 	re, e := regexp.Compile(*filter)
-	if e != nil || o.deep < 0 || o.reserve < 0 || o.reserve > 2 || o.workers < 1 || o.workers > 16 || o.finalists < 1 || o.shortlist < o.finalists || o.shortlist > 500 || o.small < 1 || o.large < o.small || o.large > 16384 || o.timeout <= 0 || !validURL(o.ping) || !validURL(o.download) {
+	if e != nil || o.deep < 0 || o.reserve < 0 || o.reserve > 2 || o.workers < 1 || o.workers > 16 || o.finalists < 1 || o.shortlist < o.finalists || o.shortlist > 500 || o.small < 1 || o.large < o.small || o.large > 16384 || (o.customTimeout && o.timeout <= 0) || !validURL(o.ping) || !validURL(o.download) {
 		fmt.Fprintln(os.Stderr, "参数无效，请检查正则、HTTPS 网址、并发和候选/下载上限")
 		return 2
 	}

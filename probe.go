@@ -149,8 +149,9 @@ func (n *node) run(o options, r int) {
 		base = context.Background()
 	}
 	target := o.endpoint(r)
+	limit := o.limit(r)
 	probe := func(size int64) sample {
-		ctx, cancel := context.WithTimeout(base, o.limit(r))
+		ctx, cancel := context.WithTimeout(base, limit)
 		defer cancel()
 		return measure(ctx, n.rt, target, size)
 	}
@@ -194,6 +195,9 @@ func (n *node) run(o options, r int) {
 	n.Reused[r] = s.reused
 	n.BodyMiBs[r] = s.speed
 	if r == 0 {
+		if !o.customTimeout {
+			limit = time.Second
+		}
 		var times []float64
 		for range 3 {
 			warm := probe(0)

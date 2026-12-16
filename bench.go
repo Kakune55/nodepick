@@ -125,7 +125,7 @@ func tournament(a []*node, o options, run func(*node, options, int)) []*node {
 				a = shortlist(a, k, min(o.reserve, 3-r))
 			}
 		}
-		w := min(k, []int{o.workers, 3, 1}[r])
+		w := min(k, []int{o.workers, 8, 1}[r])
 		if o.dual && r == 2 {
 			w = min(k, 3, o.workers)
 		}

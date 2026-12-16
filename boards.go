@@ -17,10 +17,10 @@ func dualPlan(o options) options {
 	return o
 }
 func (o options) limit(r int) time.Duration {
-	if o.dual && r >= 2 && !o.customTimeout {
-		return 18 * time.Second
+	if o.customTimeout {
+		return o.timeout
 	}
-	return o.timeout
+	return [...]time.Duration{3 * time.Second, 3 * time.Second, 4 * time.Second, 10 * time.Second}[r]
 }
 func (n *node) webEligible() bool {
 	return n.Pass >= 2 && n.WebScore > 0
