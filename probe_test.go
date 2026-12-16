@@ -7,6 +7,24 @@ import (
 	"time"
 )
 
+func TestForbiddenPingFallback(t *testing.T) {
+	h := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/backup" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer h.Close()
+	o := defaults()
+	o.ping, o.pingFallback = h.URL, h.URL+"/backup"
+	n := &node{rt: h.Client().Transport.(*http.Transport)}
+	n.run(o, 0)
+	if n.Pass != 1 || n.WarmSamples != 3 || n.Retried || n.Failure != "" {
+		t.Fatalf("fallback failed: %+v", n)
+	}
+}
+
 func TestConnectionReuseAndBody(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {

@@ -148,10 +148,11 @@ func (n *node) run(o options, r int) {
 	if base == nil {
 		base = context.Background()
 	}
+	target := o.endpoint(r)
 	probe := func(size int64) sample {
 		ctx, cancel := context.WithTimeout(base, o.limit(r))
 		defer cancel()
-		return measure(ctx, n.rt, o.endpoint(r), size)
+		return measure(ctx, n.rt, target, size)
 	}
 	// The default download host differs from the 204 host. Prime it without
 	// consuming test payload. A failed HEAD does not disqualify a valid GET.
@@ -161,6 +162,11 @@ func (n *node) run(o options, r int) {
 	s := probe(o.size(r))
 	if r == 0 && (s.reason == "超时" || s.reason == "连接/TLS") && base.Err() == nil {
 		n.Retried = true
+		s = probe(0)
+	}
+	if r == 0 && s.reason == "HTTP 403" && o.pingFallback != "" && base.Err() == nil {
+		// Keep all warm samples on the same origin as the successful cold probe.
+		target = o.pingFallback
 		s = probe(0)
 	}
 	n.Bytes += s.bytes

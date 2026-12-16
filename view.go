@@ -202,6 +202,24 @@ func (m *model) status(n node) string {
 	}
 	return "未入围"
 }
+func quotaLine(name string, q trafficQuota, width int, highlight bool) string {
+	if q.Total == 0 {
+		return cut(name, width)
+	}
+	used, total := float64(q.Upload)+float64(q.Download), float64(q.Total)
+	ratio := used / total
+	gb := func(bytes float64) string { return strings.TrimSuffix(fmt.Sprintf("%.1f", bytes/(1<<30)), ".0") }
+	text := fmt.Sprintf(" %3.0f%%  %s/%s GB", ratio*100, gb(used), gb(total))
+	size := min(18, max(5, width-24-len(text)))
+	filled := int(min(1.0, ratio)*float64(size) + .5)
+	bar, rest := strings.Repeat("━", filled), strings.Repeat("─", size-filled)
+	if !highlight {
+		bar = mint.Render(bar)
+		rest = dim.Render(rest)
+	}
+	return pad(name, width-size-len(text)-2) + "  " + bar + rest + text
+}
+
 func nicName(name string) string {
 	if name == "" {
 		return "系统默认"
@@ -227,7 +245,7 @@ func (m *model) View() string {
 		step = "节点详情"
 	}
 	if m.nics != nil {
-		step = "出站网卡"
+		step = "出站网卡 · ICMP " + nicTarget
 	} else if m.choosingProfile {
 		step = "本地配置"
 	}
@@ -248,8 +266,14 @@ func (m *model) View() string {
 					if m.profiles[i].current {
 						name = "[当前] " + name
 					}
+					name = quotaLine(name, m.profiles[i].quota, w-2, i == pos)
 				} else {
-					name = nicName(m.nics[i])
+					r, ok := m.nicResults[m.nics[i]]
+					if !ok {
+						r.ip = "–"
+						r.status = "检测中"
+					}
+					name = pad(nicName(m.nics[i]), w-30) + "  " + pad(r.ip, 15) + "   " + r.status
 				}
 				if i == pos {
 					line(selected.Render(pad("› "+name, w)))
@@ -259,6 +283,9 @@ func (m *model) View() string {
 			}
 			rule()
 			hint := "↑↓ 选择   Enter 确认   Esc 返回"
+			if !m.choosingProfile {
+				hint = "↑↓ 选择  Enter 确认  r 重测  Esc 返回"
+			}
 			if !m.choosingProfile && m.nicPos > 0 {
 				hint += "   · 阿里 DoH"
 			}
@@ -267,9 +294,11 @@ func (m *model) View() string {
 		}
 		src := strings.Trim(m.src.Value(), " \"'")
 		summary := label(filepath.Base(src))
+		var quota trafficQuota
 		for _, p := range m.profiles {
 			if p.path == src {
 				summary = p.name
+				quota = p.quota
 				break
 			}
 		}
@@ -284,6 +313,7 @@ func (m *model) View() string {
 		}
 		if m.focus == 1 {
 			summary = m.src.View()
+			quota = trafficQuota{}
 		}
 		f := m.pattern.View()
 		if m.focus != 2 && m.pattern.Value() == "" {
@@ -294,7 +324,7 @@ func (m *model) View() string {
 		if m.focus != 0 {
 			profileHint = ""
 		}
-		line(mint.Render("订阅  ") + cut(summary, w-10) + dim.Render(profileHint))
+		line(mint.Render("订阅  ") + quotaLine(summary+dim.Render(profileHint), quota, w-6, false))
 		line("")
 		line(mint.Render("过滤  ") + f)
 		line("")

@@ -11,7 +11,10 @@ import (
 type localProfile struct {
 	name, path string
 	current    bool
+	quota      trafficQuota
 }
+
+type trafficQuota struct{ Upload, Download, Total uint64 }
 
 func usableProfile(path string) bool {
 	info, err := os.Stat(path)
@@ -26,7 +29,10 @@ func vergeProfiles(dir string) []localProfile {
 	b, err := input(index)
 	var manifest struct {
 		Current string
-		Items   []struct{ UID, Type, Name, File string }
+		Items   []struct {
+			UID, Type, Name, File string
+			Extra                 yaml.Node
+		}
 	}
 	if err != nil || yaml.Unmarshal(b, &manifest) != nil {
 		return nil
@@ -48,6 +54,9 @@ func vergeProfiles(dir string) []localProfile {
 			name = "订阅 " + label(item.UID)
 		}
 		p := localProfile{name: name, path: path, current: item.UID != "" && manifest.Current == item.UID}
+		if err := item.Extra.Decode(&p.quota); err != nil {
+			p.quota = trafficQuota{}
+		}
 		out = append(out, p)
 		if p.current {
 			out[0], out[len(out)-1] = p, out[0]

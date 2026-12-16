@@ -43,6 +43,8 @@ const (
 )
 
 type model struct {
+	nicResults                                                      map[string]nicResult
+	nicGeneration                                                   int
 	profiles                                                        []localProfile
 	profilePos                                                      int
 	choosingProfile                                                 bool
@@ -97,16 +99,21 @@ func localProfiles() []localProfile {
 		seen[path] = true
 		dir := filepath.Dir(path)
 		verge := filepath.Base(path) == "clash-verge.yaml"
-		if usableProfile(path) {
-			name := filepath.Base(dir) + " / " + filepath.Base(path)
-			if verge {
-				name = "Clash Verge · 运行配置"
-			}
-			profiles = append(profiles, localProfile{name: name, path: path})
-		}
+		var subscriptions []localProfile
 		if verge {
-			profiles = append(profiles, vergeProfiles(dir)...)
+			subscriptions = vergeProfiles(dir)
 		}
+		if usableProfile(path) {
+			p := localProfile{name: filepath.Base(dir) + " / " + filepath.Base(path), path: path}
+			if verge {
+				p.name = "Clash Verge · 运行配置"
+				if len(subscriptions) > 0 && subscriptions[0].current {
+					p.quota = subscriptions[0].quota
+				}
+			}
+			profiles = append(profiles, p)
+		}
+		profiles = append(profiles, subscriptions...)
 	}
 	return profiles
 }
@@ -396,6 +403,10 @@ func (m *model) Update(v tea.Msg) (tea.Model, tea.Cmd) {
 		m.w = x.Width
 		m.h = x.Height
 		m.resize()
+	case nicResult:
+		if m.nics != nil && x.generation == m.nicGeneration {
+			m.nicResults[x.name] = x
+		}
 	case verification:
 		m.checking = false
 		m.cancel()
@@ -478,7 +489,17 @@ func (m *model) Update(v tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.state == home && (m.nics != nil || s == "f2") {
+			opening := m.nics == nil
 			m.selectNIC(s)
+			if m.nics != nil && (opening || s == "r") {
+				m.nicGeneration++
+				m.nicResults = make(map[string]nicResult)
+				var cmds []tea.Cmd
+				for _, name := range m.nics {
+					cmds = append(cmds, checkNIC(name, m.nicGeneration))
+				}
+				return m, tea.Batch(cmds...)
+			}
 			return m, nil
 		}
 		if m.focus == 0 && (s == "d" || s == "v" || s == "V") && (m.state == ready || m.state == done) {

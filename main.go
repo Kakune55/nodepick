@@ -65,6 +65,9 @@ func cli() int {
 	set := map[string]bool{}
 	flag.Visit(func(f *flag.Flag) { set[f.Name] = true })
 	o.customTimeout = set["timeout"]
+	if !set["ping"] {
+		o.pingFallback = "https://www.gstatic.com/generate_204"
+	}
 	if *dual {
 		plan := dualPlan(o)
 		if set["small"] {

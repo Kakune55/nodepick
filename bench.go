@@ -59,7 +59,7 @@ type options struct {
 
 	small, large, workers, finalists, shortlist, reserve int
 	timeout                                              time.Duration
-	ping, download                                       string
+	ping, pingFallback, download                         string
 }
 
 func (o options) size(round int) int64 {
